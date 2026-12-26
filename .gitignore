@@ -14,4 +14,7 @@
 .cxx
 local.properties
 *.png
+*.apk
+SUMMARY
 /app/build/
+/app/release/

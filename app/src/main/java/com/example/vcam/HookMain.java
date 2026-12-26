@@ -244,7 +244,7 @@ public class HookMain implements IXposedHookLoadPackage {
                         else if (outputFileOpts == null) outputFileOpts = param.args[i];
                         else callback = param.args[i];
                     }
-                    XposedBridge.log("\u3010VCAM-BOLT\u3011takePicture args: opts=" + (outputFileOpts != null ? outputFileOpts.getClass().getName() : "null") + " exec=" + (executor != null) + " cb=" + (callback != null ? callback.getClass().getName() : "null"));
+                    
                     if (callback == null) { XposedBridge.log("\u3010VCAM-BOLT\u3011takePicture: no callback"); return; }
                     java.io.File outFile = null;
                     if (outputFileOpts != null) {
@@ -290,7 +290,7 @@ public class HookMain implements IXposedHookLoadPackage {
                     java.io.FileOutputStream fos = new java.io.FileOutputStream(outFile);
                     fos.write(jpeg);
                     fos.close();
-                    XposedBridge.log("\u3010VCAM-BOLT\u3011takePicture wrote " + jpeg.length + "b to " + outFile.getAbsolutePath());
+                    
                     final Object cb = callback;
                     final java.io.File savedFile = outFile;
                     final java.util.concurrent.Executor exec = executor;
@@ -311,7 +311,7 @@ public class HookMain implements IXposedHookLoadPackage {
                                 // Get results class from the method parameter
                                 Class<?> resultsClass = (onSavedMethod != null) ? onSavedMethod.getParameterTypes()[0] : null;
                                 if (onSavedMethod != null) onSavedMethod.setAccessible(true);
-                                XposedBridge.log("\u3010VCAM-BOLT\u3011onSaved=" + onSavedMethod + " resultsClass=" + resultsClass);
+                                
                                 Object results = null;
                                 if (resultsClass != null) {
                                     for (java.lang.reflect.Constructor<?> c : resultsClass.getDeclaredConstructors()) {
@@ -348,9 +348,8 @@ public class HookMain implements IXposedHookLoadPackage {
                                                 try {
                                                     Class<?> sub = cl.loadClass(cn);
                                                     if (resultsClass.isAssignableFrom(sub) && sub != resultsClass && !java.lang.reflect.Modifier.isAbstract(sub.getModifiers())) {
-                                                        XposedBridge.log("\u3010VCAM-BOLT\u3011found concrete: " + cn);
+                                                        
                                                         for (java.lang.reflect.Constructor<?> c : sub.getDeclaredConstructors()) {
-                                                            XposedBridge.log("【VCAM-BOLT】  ctor: " + java.util.Arrays.toString(c.getParameterTypes()));
                                                         }
                                                         // Try Uri ctor
                                                         for (java.lang.reflect.Constructor<?> c : sub.getDeclaredConstructors()) {
@@ -383,8 +382,7 @@ public class HookMain implements IXposedHookLoadPackage {
                                                                 Object[] cArgs = new Object[pts.length];
                                                                 try {
                                                                     results = c.newInstance(cArgs);
-                                                                    XposedBridge.log("【VCAM-BOLT】ctor(" + pts.length + " nulls) OK");
-                                                                } catch (Throwable ce) { XposedBridge.log("【VCAM-BOLT】ctor(" + pts.length + " nulls) err: " + (ce.getCause() != null ? ce.getCause() : ce)); }
+                                                                } catch (Throwable ce) { }
                                                                 break;
                                                             }
                                                         }
@@ -397,14 +395,12 @@ public class HookMain implements IXposedHookLoadPackage {
                                                                 Object unsafe = uf.get(null);
                                                                 java.lang.reflect.Method allocM = unsafeClass.getMethod("allocateInstance", Class.class);
                                                                 results = allocM.invoke(unsafe, sub);
-                                                                XposedBridge.log("【VCAM-BOLT】Unsafe on concrete OK");
-                                                            } catch (Throwable ux) { XposedBridge.log("【VCAM-BOLT】Unsafe concrete err: " + ux); }
+                                                            } catch (Throwable ux) { }
                                                         }
                                                         // Set Uri field
                                                         if (results != null) {
                                                             for (java.lang.reflect.Field fld : sub.getDeclaredFields()) { if (fld.getType() == android.net.Uri.class) { fld.setAccessible(true); fld.set(results, savedUri); break; } }
                                                             for (java.lang.reflect.Field fld : resultsClass.getDeclaredFields()) { if (fld.getType() == android.net.Uri.class) { fld.setAccessible(true); fld.set(results, savedUri); break; } }
-                                                            XposedBridge.log("【VCAM-BOLT】created results via " + sub.getName());
                                                         }
                                                         break;
                                                     }
@@ -422,8 +418,8 @@ public class HookMain implements IXposedHookLoadPackage {
                                         java.lang.reflect.Method allocM = unsafeClass.getMethod("allocateInstance", Class.class);
                                         results = allocM.invoke(unsafe, resultsClass);
                                         for (java.lang.reflect.Field fld : resultsClass.getDeclaredFields()) { if (fld.getType() == android.net.Uri.class) { fld.setAccessible(true); fld.set(results, savedUri); break; } }
-                                        XposedBridge.log("\u3010VCAM-BOLT\u3011Unsafe result: " + results);
-                                    } catch (Throwable ex) { XposedBridge.log("\u3010VCAM-BOLT\u3011Unsafe err: " + ex); }
+                                        
+                                    } catch (Throwable ex) { }
                                 }
                                 // Set savedUri in An.z superclass Object fields
                                 if (results != null) {
@@ -443,16 +439,16 @@ public class HookMain implements IXposedHookLoadPackage {
                                     }
                                 }
                                 if (continuation != null && results != null) {
-                                    XposedBridge.log("\u3010VCAM-BOLT\u3011resuming continuation: " + continuation.getClass().getName());
+                                    
                                     java.lang.reflect.Method resumeWith = null;
                                     for (java.lang.reflect.Method m : continuation.getClass().getMethods()) {
                                         if (m.getName().equals("resumeWith") && m.getParameterTypes().length == 1) { resumeWith = m; break; }
                                     }
                                     if (resumeWith != null) {
                                         resumeWith.invoke(continuation, results);
-                                        XposedBridge.log("\u3010VCAM-BOLT\u3011resume OK!");
+                                        
                                     } else {
-                                        XposedBridge.log("\u3010VCAM-BOLT\u3011no resumeWith found");
+                                        
                                     }
                                 } else {
                                     XposedBridge.log("\u3010VCAM-BOLT\u3011no continuation or results: cont=" + continuation + " res=" + results);
@@ -473,7 +469,7 @@ public class HookMain implements IXposedHookLoadPackage {
                     if (exec != null) exec.execute(invokeCallback);
                     else new android.os.Handler(android.os.Looper.getMainLooper()).post(invokeCallback);
                     param.setResult(null);
-                    XposedBridge.log("\u3010VCAM-BOLT\u3011takePicture intercepted!");
+                    
                 }
             });
             XposedBridge.log("\u3010VCAM-BOLT\u3011hookBoltTakePicture OK on " + imgCaptureClass.getName());
@@ -607,7 +603,6 @@ public class HookMain implements IXposedHookLoadPackage {
                             android.media.Image fakeImg = makeFakeImage(w, h, jpeg);
                             if (fakeImg != null) {
                                 param.setResult(fakeImg);
-                                XposedBridge.log("\u3010VCAM-BOLT\u3011acquireNextImage " + w + "x" + h + " -> fake " + jpeg.length + "b");
                             }
 
                             String outPath = boltOutputPath;
@@ -674,7 +669,7 @@ public class HookMain implements IXposedHookLoadPackage {
                                     if (end < 0) end = sub.length();
                                     String path = sub.substring(0, end).trim();
                                     boltOutputPath = path;
-                                    XposedBridge.log("\u3010VCAM-BOLT\u3011captured outputFile: " + path);
+                                    
                                 }
                             }
                         }
@@ -905,7 +900,6 @@ public class HookMain implements IXposedHookLoadPackage {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 if (moduleDisabled) return;
-                XposedBridge.log("【VCAM】4参数拍照");
                 if (param.args[1] != null) {
                     process_a_shot_YUV(param);
                 }
@@ -1283,7 +1277,6 @@ public class HookMain implements IXposedHookLoadPackage {
                     return;
                 }
                 if (moduleDisabled || livePreviewDisabled) return;
-                XposedBridge.log("【VCAM】开始build请求");
                 process_camera2_play();
 
                 if (boltListener != null && boltJpegReader != null) {
