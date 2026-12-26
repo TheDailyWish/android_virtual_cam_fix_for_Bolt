@@ -25,10 +25,14 @@ import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.widget.Toast;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FileReader;
 import java.io.IOException;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.Executor;
@@ -49,6 +53,11 @@ public class HookMain implements IXposedHookLoadPackage {
     public static Camera camera_onPreviewFrame;
     public static Camera start_preview_camera;
     public static volatile byte[] data_buffer = {0};
+    public static volatile String boltOutputPath = null;
+    public static volatile android.media.ImageReader.OnImageAvailableListener boltListener = null;
+    public static volatile android.os.Handler boltListenerHandler = null;
+    public static volatile android.media.ImageReader boltJpegReader = null;
+    public static volatile Class<?> boltTakePictureClass = null;
     public static byte[] input;
     public static int mhight;
     public static int mwidth;
@@ -64,12 +73,18 @@ public class HookMain implements IXposedHookLoadPackage {
     public static Camera mcamera1;
     public int imageReaderFormat = 0;
     public static boolean is_first_hook_build = true;
+    private volatile boolean isBolt = false;
 
     public static int onemhight;
     public static int onemwidth;
     public static Class camera_callback_calss;
 
     public static String video_path = "/storage/emulated/0/DCIM/Camera1/";
+    public static volatile boolean livePreviewDisabled = false;
+    private static volatile long lastModeSync = 0;
+    public static volatile boolean noToast = false;
+    public static volatile int camWidth = 0;
+    public static volatile int camHeight = 0;
 
     public static Surface c2_preview_Surfcae;
     public static Surface c2_preview_Surfcae_1;
@@ -93,124 +108,648 @@ public class HookMain implements IXposedHookLoadPackage {
     public static Class c2_state_callback;
     public Context toast_content;
 
-    public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Exception {
+    private Set<String> readTargets() {
+        Set<String> targets = new HashSet<>();
+        File f = new File(Environment.getExternalStorageDirectory(), "DCIM/Camera1/target_apps.txt");
+        if (!f.exists()) return targets;
+        try (BufferedReader br = new BufferedReader(new FileReader(f))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                line = line.trim();
+                if (!line.isEmpty()) targets.add(line);
+            }
+        } catch (Exception ignored) {}
+        return targets;
+    }
 
-        // --- ПОЧАТОК: ІДЕАЛЬНА ПІДМІНА ТІЛЬКИ ДЛЯ BOLT COURIER (ВАРІАНТ Б - З ВІДЕО) ---
-        if (lpparam.processName != null && lpparam.processName.contains("bolt")) {
-            if ("com.bolt.deliverycourier".equals(lpparam.packageName)) {
-                XposedBridge.log("【VCAM-BOLT】Активовано режим: Випадковий кадр з virtual.mp4");
-                
-                XC_MethodHook imageReaderHook = new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                        android.media.Image image = (android.media.Image) param.getResult();
-                        if (image != null) {
-                            int format = image.getFormat();
-                            if (format == 256 || format == 35) {
-                                XposedBridge.log("【VCAM-BOLT】Спіймано кадр (формат " + format + "), починаємо підміну з відео!");
-                                android.media.Image.Plane[] planes = image.getPlanes();
-                                if (planes != null && planes.length > 0) {
-                                    java.nio.ByteBuffer buffer = planes[0].getBuffer();
-                                    
-                                    // Шукаємо virtual.mp4 замість 1000.bmp
-                                    String privatePath = "/storage/emulated/0/Android/data/com.bolt.deliverycourier/files/virtual.mp4";
-                                    String publicPath = Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/virtual.mp4";
-                                    
-                                    File fakeVideo = new File(privatePath);
-                                    if (!fakeVideo.exists()) {
-                                        fakeVideo = new File(publicPath); 
-                                    }
-                                    
-                                    if (fakeVideo.exists()) {
-                                        try {
-                                            // МАГІЯ: Витягуємо кадр з відео
-                                            android.media.MediaMetadataRetriever retriever = new android.media.MediaMetadataRetriever();
-                                            retriever.setDataSource(fakeVideo.getAbsolutePath());
-                                            
-                                            // Дізнаємося довжину відео і беремо абсолютно випадковий кадр (щоб фото завжди були трохи різні)
-                                            String durStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION);
-                                            long durationMs = durStr != null ? Long.parseLong(durStr) : 1000;
-                                            long randomTimeUs = (long) (Math.random() * durationMs * 1000); 
-                                            
-                                            Bitmap bmp = retriever.getFrameAtTime(randomTimeUs, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-                                            retriever.release(); // Звільняємо пам'ять
-                                            
-                                            if (bmp == null) {
-                                                XposedBridge.log("【VCAM-BOLT】Помилка: Не вдалося витягти кадр з відео");
-                                                return;
-                                            }
-                                            
-                                            byte[] fakeBytes;
-                                            if (format == 256) {
-                                                ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                                                bmp.compress(Bitmap.CompressFormat.JPEG, 90, baos);
-                                                fakeBytes = baos.toByteArray();
-                                            } else {
-                                                fakeBytes = getYUVByBitmap(bmp); // Якщо потрібен YUV
-                                            }
-                                            
-                                            // ХАК: Запис у Read-Only буфер напряму через фізичну пам'ять
-                                            long address = 0;
-                                            try {
-                                                java.lang.reflect.Field addressField = java.nio.Buffer.class.getDeclaredField("address");
-                                                addressField.setAccessible(true);
-                                                address = addressField.getLong(buffer);
-                                            } catch (Throwable e) {
-                                                XposedBridge.log("【VCAM-BOLT】Не вдалося отримати адресу буфера: " + e.toString());
-                                            }
-                                            
-                                            if (address != 0) {
-                                                int len = Math.min(fakeBytes.length, buffer.capacity());
-                                                boolean copied = false;
-                                                
-                                                try {
-                                                    Class<?> memoryClass = Class.forName("libcore.io.Memory");
-                                                    java.lang.reflect.Method pokeByteArray = memoryClass.getMethod("pokeByteArray", long.class, byte[].class, int.class, int.class);
-                                                    pokeByteArray.invoke(null, address, fakeBytes, 0, len);
-                                                    copied = true;
-                                                } catch (Throwable e1) {
-                                                    try {
-                                                        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
-                                                        java.lang.reflect.Field theUnsafeField = unsafeClass.getDeclaredField("theUnsafe");
-                                                        theUnsafeField.setAccessible(true);
-                                                        Object unsafe = theUnsafeField.get(null);
-                                                        
-                                                        java.lang.reflect.Field baseOffsetField = unsafeClass.getDeclaredField("ARRAY_BYTE_BASE_OFFSET");
-                                                        baseOffsetField.setAccessible(true);
-                                                        int baseOffset = (int) baseOffsetField.get(null);
-                                                        
-                                                        java.lang.reflect.Method copyMemory = unsafeClass.getMethod("copyMemory", Object.class, long.class, Object.class, long.class, long.class);
-                                                        copyMemory.invoke(unsafe, fakeBytes, (long) baseOffset, null, address, (long) len);
-                                                        copied = true;
-                                                    } catch (Throwable e2) {
-                                                        XposedBridge.log("【VCAM-BOLT】Помилка запису пам'яті: " + e2.toString());
-                                                    }
-                                                }
-                                                
-                                                if (copied) {
-                                                    XposedBridge.log("【VCAM-BOLT】Успішно: КАДР З ВІДЕО ВІДПРАВЛЕНО В BOLT!");
-                                                }
-                                            }
-                                        } catch (Throwable e) {
-                                            XposedBridge.log("【VCAM-BOLT】Загальна помилка роботи з відео: " + e.toString());
+    private void syncMediaFiles() {
+        android.os.StrictMode.ThreadPolicy old = android.os.StrictMode.getThreadPolicy();
+        android.os.StrictMode.setThreadPolicy(new android.os.StrictMode.ThreadPolicy.Builder().permitNetwork().build());
+        try { syncMediaFilesInner(); } finally { android.os.StrictMode.setThreadPolicy(old); }
+    }
+    private void syncMediaFilesInner() {
+        String[] files = {"virtual.mp4", "1000.bmp"};
+        for (String name : files) {
+            try {
+                java.io.File dest = new java.io.File(video_path + name);
+                java.net.Socket sock = new java.net.Socket("127.0.0.1", 18294);
+                sock.getOutputStream().write(name.getBytes());
+                sock.getOutputStream().flush();
+                java.io.InputStream in = sock.getInputStream();
+                byte[] szBuf = new byte[8];
+                int rd = 0;
+                while (rd < 8) { int r = in.read(szBuf, rd, 8 - rd); if (r < 0) break; rd += r; }
+                long sz = 0;
+                for (int i = 0; i < 8; i++) sz = (sz << 8) | (szBuf[i] & 0xff);
+                if (sz == 0) { sock.close(); XposedBridge.log("\u3010VCAM\u3011" + name + ": server has no file"); continue; }
+                if (dest.exists() && dest.length() == sz) { sock.close(); continue; }
+                dest.getParentFile().mkdirs();
+                java.io.FileOutputStream fos = new java.io.FileOutputStream(dest);
+                byte[] buf = new byte[8192];
+                long rem = sz;
+                while (rem > 0) { int r = in.read(buf, 0, (int)Math.min(buf.length, rem)); if (r < 0) break; fos.write(buf, 0, r); rem -= r; }
+                fos.close(); sock.close();
+                XposedBridge.log("\u3010VCAM\u3011synced " + name + " (" + dest.length() + "b via tcp)");
+            } catch (Throwable e) { XposedBridge.log("\u3010VCAM\u3011sync " + name + ": " + e); }
+        }
+        // Sync mode + settings
+        try {
+            java.net.Socket sock = new java.net.Socket("127.0.0.1", 18294);
+            sock.getOutputStream().write("mode.txt".getBytes());
+            sock.getOutputStream().flush();
+            java.io.InputStream in = sock.getInputStream();
+            byte[] szBuf = new byte[8];
+            int rd = 0;
+            while (rd < 8) { int r = in.read(szBuf, rd, 8 - rd); if (r < 0) break; rd += r; }
+            long sz = 0;
+            for (int i = 0; i < 8; i++) sz = (sz << 8) | (szBuf[i] & 0xff);
+            if (sz > 0 && sz < 200) {
+                byte[] data = new byte[(int)sz];
+                rd = 0;
+                while (rd < sz) { int r = in.read(data, rd, (int)(sz - rd)); if (r < 0) break; rd += r; }
+                String content = new String(data).trim();
+                // Format: "photo:notoast" or "live:toast" or just "photo"/"live"
+                String[] parts = content.split(":");
+                String mode = parts[0];
+                livePreviewDisabled = "photo".equals(mode);
+                noToast = parts.length > 1 && "notoast".equals(parts[1]);
+                XposedBridge.log("\u3010VCAM\u3011mode=" + mode + " livePreviewDisabled=" + livePreviewDisabled + " noToast=" + noToast);
+            }
+            sock.close();
+        } catch (Throwable e) { /* VCAM not running, keep current mode */ }
+        // Report camera resolution back to VCAM
+        if (camWidth > 0 && camHeight > 0) {
+            try {
+                java.net.Socket sock = new java.net.Socket("127.0.0.1", 18294);
+                sock.getOutputStream().write(("camres:" + camWidth + "x" + camHeight).getBytes());
+                sock.getOutputStream().flush();
+                sock.close();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void showVcamToast() {
+        if (toast_content == null || noToast) return;
+        try {
+            int w = camWidth > 0 ? camWidth : (mwidth > 0 ? mwidth : onemwidth);
+            int h = camHeight > 0 ? camHeight : (mhight > 0 ? mhight : onemhight);
+            String mode = livePreviewDisabled ? "Фото" : "Відео";
+            final String msg = w > 0 ? "VCAM: " + mode + " " + w + "x" + h : "VCAM: " + mode;
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                Toast.makeText(toast_content, msg, Toast.LENGTH_SHORT).show()
+            );
+        } catch (Throwable e) { XposedBridge.log("【VCAM】toast err: " + e); }
+    }
+
+    private void hookBoltTakePicture(final Class<?> imgCaptureClass, final XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            java.lang.reflect.Method targetMethod = null;
+            for (java.lang.reflect.Method m : imgCaptureClass.getDeclaredMethods()) {
+                if (m.getReturnType() != void.class) continue;
+                Class<?>[] pts = m.getParameterTypes();
+                if (pts.length < 3) continue;
+                boolean hasExecutor = false;
+                for (Class<?> p : pts) { if (p == java.util.concurrent.Executor.class) { hasExecutor = true; break; } }
+                if (hasExecutor) { targetMethod = m; break; }
+            }
+            if (targetMethod == null) {
+                XposedBridge.log("\u3010VCAM-BOLT\u3011no takePicture-like method on " + imgCaptureClass.getName());
+                for (java.lang.reflect.Method m : imgCaptureClass.getDeclaredMethods()) {
+                    XposedBridge.log("  " + m.getName() + " " + java.util.Arrays.toString(m.getParameterTypes()) + " -> " + m.getReturnType().getName());
+                }
+                return;
+            }
+            final Class<?>[] paramTypes = targetMethod.getParameterTypes();
+            XposedBridge.log("\u3010VCAM-BOLT\u3011found takePicture method: " + targetMethod.getName() + " " + java.util.Arrays.toString(paramTypes));
+            XposedBridge.hookMethod(targetMethod, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    Object outputFileOpts = null;
+                    java.util.concurrent.Executor executor = null;
+                    Object callback = null;
+                    for (int i = 0; i < param.args.length; i++) {
+                        if (param.args[i] instanceof java.util.concurrent.Executor) executor = (java.util.concurrent.Executor) param.args[i];
+                        else if (outputFileOpts == null) outputFileOpts = param.args[i];
+                        else callback = param.args[i];
+                    }
+                    XposedBridge.log("\u3010VCAM-BOLT\u3011takePicture args: opts=" + (outputFileOpts != null ? outputFileOpts.getClass().getName() : "null") + " exec=" + (executor != null) + " cb=" + (callback != null ? callback.getClass().getName() : "null"));
+                    if (callback == null) { XposedBridge.log("\u3010VCAM-BOLT\u3011takePicture: no callback"); return; }
+                    java.io.File outFile = null;
+                    if (outputFileOpts != null) {
+                        try {
+                            for (java.lang.reflect.Field f : outputFileOpts.getClass().getDeclaredFields()) {
+                                if (f.getType() == java.io.File.class) { f.setAccessible(true); outFile = (java.io.File) f.get(outputFileOpts); break; }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                    if (outFile == null && boltOutputPath != null) outFile = new java.io.File(boltOutputPath);
+                    if (outFile == null) { XposedBridge.log("\u3010VCAM-BOLT\u3011takePicture: no output file"); return; }
+                    byte[] jpeg = null;
+                    boolean isPhotoOnlyMode = livePreviewDisabled;
+                    try {
+                        if (isPhotoOnlyMode) {
+                            java.io.File photoFile = new java.io.File(video_path + "1000.bmp");
+                            if (!photoFile.exists()) { XposedBridge.log("\u3010VCAM-BOLT\u3011takePicture: no 1000.bmp at " + video_path); return; }
+                            Bitmap bmp = BitmapFactory.decodeFile(photoFile.getAbsolutePath());
+                            if (bmp == null) { XposedBridge.log("\u3010VCAM-BOLT\u3011takePicture: decode 1000.bmp failed"); return; }
+                            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 95, baos);
+                            jpeg = baos.toByteArray();
+                            bmp.recycle();
+                        } else {
+                            String vidPath = video_path + "virtual.mp4";
+                            java.io.File fakeVideo = new java.io.File(vidPath);
+                            if (!fakeVideo.exists()) { XposedBridge.log("\u3010VCAM-BOLT\u3011takePicture: no virtual.mp4 at " + vidPath); return; }
+                            android.media.MediaMetadataRetriever ret = new android.media.MediaMetadataRetriever();
+                            java.io.FileInputStream fis = new java.io.FileInputStream(fakeVideo);
+                            ret.setDataSource(fis.getFD());
+                            fis.close();
+                            long dur = Long.parseLong(ret.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)) * 1000;
+                            long pos = (long)(Math.random() * dur);
+                            Bitmap bmp = ret.getFrameAtTime(pos, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                            ret.release();
+                            if (bmp == null) { XposedBridge.log("\u3010VCAM-BOLT\u3011takePicture: no frame"); return; }
+                            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 95, baos);
+                            jpeg = baos.toByteArray();
+                            bmp.recycle();
+                        }
+                    } catch (Throwable e) { XposedBridge.log("\u3010VCAM-BOLT\u3011takePicture jpeg err: " + e); return; }
+                    java.io.FileOutputStream fos = new java.io.FileOutputStream(outFile);
+                    fos.write(jpeg);
+                    fos.close();
+                    XposedBridge.log("\u3010VCAM-BOLT\u3011takePicture wrote " + jpeg.length + "b to " + outFile.getAbsolutePath());
+                    final Object cb = callback;
+                    final java.io.File savedFile = outFile;
+                    final java.util.concurrent.Executor exec = executor;
+                    Runnable invokeCallback = new Runnable() {
+                        public void run() {
+                            try {
+                                android.net.Uri savedUri = android.net.Uri.fromFile(savedFile);
+                                // Find success method on callback by signature (R8 renamed onImageSaved)
+                                java.lang.reflect.Method onSavedMethod = null;
+                                for (java.lang.reflect.Method m : paramTypes[2].getDeclaredMethods()) {
+                                    if (m.getParameterTypes().length == 1 && m.getReturnType() == void.class) {
+                                        Class<?> pt = m.getParameterTypes()[0];
+                                        if (pt != Object.class && pt != String.class && !Throwable.class.isAssignableFrom(pt) && !pt.getName().startsWith("android.") && !pt.getName().startsWith("java.")) {
+                                            onSavedMethod = m; break;
                                         }
-                                    } else {
-                                        XposedBridge.log("【VCAM-BOLT】Помилка: Файл virtual.mp4 не знайдено!");
                                     }
+                                }
+                                // Get results class from the method parameter
+                                Class<?> resultsClass = (onSavedMethod != null) ? onSavedMethod.getParameterTypes()[0] : null;
+                                if (onSavedMethod != null) onSavedMethod.setAccessible(true);
+                                XposedBridge.log("\u3010VCAM-BOLT\u3011onSaved=" + onSavedMethod + " resultsClass=" + resultsClass);
+                                Object results = null;
+                                if (resultsClass != null) {
+                                    for (java.lang.reflect.Constructor<?> c : resultsClass.getDeclaredConstructors()) {
+                                        c.setAccessible(true);
+                                        Class<?>[] pts = c.getParameterTypes();
+                                        if (pts.length == 1 && pts[0] == android.net.Uri.class) {
+                                            try { results = c.newInstance(savedUri); } catch (Throwable ign) {}
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (results == null && resultsClass != null) {
+                                    try {
+                                        String pkg = resultsClass.getName();
+                                        int dot = pkg.lastIndexOf('.');
+                                        String pkgPrefix = (dot > 0) ? pkg.substring(0, dot + 1) : "";
+                                        ClassLoader cl = resultsClass.getClassLoader();
+                                        java.lang.reflect.Field plf = cl.getClass().getSuperclass().getDeclaredField("pathList");
+                                        plf.setAccessible(true);
+                                        Object pathList = plf.get(cl);
+                                        java.lang.reflect.Field def = pathList.getClass().getDeclaredField("dexElements");
+                                        def.setAccessible(true);
+                                        Object[] dexElements = (Object[]) def.get(pathList);
+                                        for (Object elem : dexElements) {
+                                            if (results != null) break;
+                                            java.lang.reflect.Field dff = elem.getClass().getDeclaredField("dexFile");
+                                            dff.setAccessible(true);
+                                            dalvik.system.DexFile df = (dalvik.system.DexFile) dff.get(elem);
+                                            if (df == null) continue;
+                                            java.util.Enumeration<String> entries = df.entries();
+                                            while (entries.hasMoreElements()) {
+                                                String cn = entries.nextElement();
+                                                if (!cn.startsWith(pkgPrefix)) continue;
+                                                try {
+                                                    Class<?> sub = cl.loadClass(cn);
+                                                    if (resultsClass.isAssignableFrom(sub) && sub != resultsClass && !java.lang.reflect.Modifier.isAbstract(sub.getModifiers())) {
+                                                        XposedBridge.log("\u3010VCAM-BOLT\u3011found concrete: " + cn);
+                                                        for (java.lang.reflect.Constructor<?> c : sub.getDeclaredConstructors()) {
+                                                            XposedBridge.log("【VCAM-BOLT】  ctor: " + java.util.Arrays.toString(c.getParameterTypes()));
+                                                        }
+                                                        // Try Uri ctor
+                                                        for (java.lang.reflect.Constructor<?> c : sub.getDeclaredConstructors()) {
+                                                            c.setAccessible(true);
+                                                            Class<?>[] pts = c.getParameterTypes();
+                                                            if (pts.length == 1 && pts[0] == android.net.Uri.class) { results = c.newInstance(savedUri); break; }
+                                                        }
+                                                        // Try no-arg ctor
+                                                        if (results == null) {
+                                                            for (java.lang.reflect.Constructor<?> c : sub.getDeclaredConstructors()) {
+                                                                c.setAccessible(true);
+                                                                if (c.getParameterTypes().length == 0) { results = c.newInstance(); break; }
+                                                            }
+                                                        }
+                                                        // Try any single-arg with null
+                                                        if (results == null) {
+                                                            for (java.lang.reflect.Constructor<?> c : sub.getDeclaredConstructors()) {
+                                                                c.setAccessible(true);
+                                                                if (c.getParameterTypes().length == 1) {
+                                                                    try { results = c.newInstance((Object) null); } catch (Throwable ign2) {}
+                                                                    break;
+                                                                }
+                                                            }
+                                                        }
+                                                        // Try N-arg ctor with all nulls
+                                                        if (results == null) {
+                                                            for (java.lang.reflect.Constructor<?> c : sub.getDeclaredConstructors()) {
+                                                                c.setAccessible(true);
+                                                                Class<?>[] pts = c.getParameterTypes();
+                                                                Object[] cArgs = new Object[pts.length];
+                                                                try {
+                                                                    results = c.newInstance(cArgs);
+                                                                    XposedBridge.log("【VCAM-BOLT】ctor(" + pts.length + " nulls) OK");
+                                                                } catch (Throwable ce) { XposedBridge.log("【VCAM-BOLT】ctor(" + pts.length + " nulls) err: " + (ce.getCause() != null ? ce.getCause() : ce)); }
+                                                                break;
+                                                            }
+                                                        }
+                                                        // Unsafe on concrete
+                                                        if (results == null) {
+                                                            try {
+                                                                Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+                                                                java.lang.reflect.Field uf = unsafeClass.getDeclaredField("theUnsafe");
+                                                                uf.setAccessible(true);
+                                                                Object unsafe = uf.get(null);
+                                                                java.lang.reflect.Method allocM = unsafeClass.getMethod("allocateInstance", Class.class);
+                                                                results = allocM.invoke(unsafe, sub);
+                                                                XposedBridge.log("【VCAM-BOLT】Unsafe on concrete OK");
+                                                            } catch (Throwable ux) { XposedBridge.log("【VCAM-BOLT】Unsafe concrete err: " + ux); }
+                                                        }
+                                                        // Set Uri field
+                                                        if (results != null) {
+                                                            for (java.lang.reflect.Field fld : sub.getDeclaredFields()) { if (fld.getType() == android.net.Uri.class) { fld.setAccessible(true); fld.set(results, savedUri); break; } }
+                                                            for (java.lang.reflect.Field fld : resultsClass.getDeclaredFields()) { if (fld.getType() == android.net.Uri.class) { fld.setAccessible(true); fld.set(results, savedUri); break; } }
+                                                            XposedBridge.log("【VCAM-BOLT】created results via " + sub.getName());
+                                                        }
+                                                        break;
+                                                    }
+                                                } catch (Throwable ign) {}
+                                            }
+                                        }
+                                    } catch (Throwable ex) { XposedBridge.log("\u3010VCAM-BOLT\u3011scan err: " + ex); }
+                                }
+                                if (results == null && resultsClass != null) {
+                                    try {
+                                        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+                                        java.lang.reflect.Field uf = unsafeClass.getDeclaredField("theUnsafe");
+                                        uf.setAccessible(true);
+                                        Object unsafe = uf.get(null);
+                                        java.lang.reflect.Method allocM = unsafeClass.getMethod("allocateInstance", Class.class);
+                                        results = allocM.invoke(unsafe, resultsClass);
+                                        for (java.lang.reflect.Field fld : resultsClass.getDeclaredFields()) { if (fld.getType() == android.net.Uri.class) { fld.setAccessible(true); fld.set(results, savedUri); break; } }
+                                        XposedBridge.log("\u3010VCAM-BOLT\u3011Unsafe result: " + results);
+                                    } catch (Throwable ex) { XposedBridge.log("\u3010VCAM-BOLT\u3011Unsafe err: " + ex); }
+                                }
+                                // Set savedUri in An.z superclass Object fields
+                                if (results != null) {
+                                    for (java.lang.reflect.Field sf : resultsClass.getDeclaredFields()) {
+                                        sf.setAccessible(true);
+                                        if (sf.getType() == Object.class) { sf.set(results, savedUri); }
+                                    }
+                                }
+                                // Resume continuation directly instead of calling c() state machine
+                                Object continuation = null;
+                                for (java.lang.reflect.Field f : cb.getClass().getDeclaredFields()) {
+                                    f.setAccessible(true);
+                                    Object val = f.get(cb);
+                                    if (val != null && val.toString().contains("CancellableContinuation")) {
+                                        continuation = val;
+                                        break;
+                                    }
+                                }
+                                if (continuation != null && results != null) {
+                                    XposedBridge.log("\u3010VCAM-BOLT\u3011resuming continuation: " + continuation.getClass().getName());
+                                    java.lang.reflect.Method resumeWith = null;
+                                    for (java.lang.reflect.Method m : continuation.getClass().getMethods()) {
+                                        if (m.getName().equals("resumeWith") && m.getParameterTypes().length == 1) { resumeWith = m; break; }
+                                    }
+                                    if (resumeWith != null) {
+                                        resumeWith.invoke(continuation, results);
+                                        XposedBridge.log("\u3010VCAM-BOLT\u3011resume OK!");
+                                    } else {
+                                        XposedBridge.log("\u3010VCAM-BOLT\u3011no resumeWith found");
+                                    }
+                                } else {
+                                    XposedBridge.log("\u3010VCAM-BOLT\u3011no continuation or results: cont=" + continuation + " res=" + results);
+                                }
+                            } catch (Throwable e) {
+                                XposedBridge.log("【VCAM-BOLT】takePicture callback err: " + e);
+                                if (e.getCause() != null) XposedBridge.log("【VCAM-BOLT】cause: " + e.getCause());
+                                if (e.getCause() != null) XposedBridge.log("【VCAM-BOLT】causeStack: " + android.util.Log.getStackTraceString(e.getCause()));
+                                // dump callback fields
+                                XposedBridge.log("【VCAM-BOLT】cb class: " + cb.getClass().getName());
+                                for (java.lang.reflect.Field f : cb.getClass().getDeclaredFields()) {
+                                    f.setAccessible(true);
+                                    try { XposedBridge.log("【VCAM-BOLT】  cb." + f.getName() + " : " + f.getType().getName() + " = " + f.get(cb)); } catch (Throwable x) {}
                                 }
                             }
                         }
+                    };
+                    if (exec != null) exec.execute(invokeCallback);
+                    else new android.os.Handler(android.os.Looper.getMainLooper()).post(invokeCallback);
+                    param.setResult(null);
+                    XposedBridge.log("\u3010VCAM-BOLT\u3011takePicture intercepted!");
+                }
+            });
+            XposedBridge.log("\u3010VCAM-BOLT\u3011hookBoltTakePicture OK on " + imgCaptureClass.getName());
+        } catch (Throwable e) {
+            XposedBridge.log("\u3010VCAM-BOLT\u3011hookBoltTakePicture failed: " + e);
+        }
+    }
+
+    public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Exception {
+
+        // Target filtering: if target_apps.txt exists and non-empty, only hook listed packages
+        Set<String> targets = readTargets();
+        if (!targets.isEmpty() && !targets.contains(lpparam.packageName)) {
+            return;
+        }
+
+        isBolt = "com.bolt.deliverycourier".equals(lpparam.packageName);
+
+        // --- ПОЧАТОК: ІДЕАЛЬНА ПІДМІНА ТІЛЬКИ ДЛЯ BOLT COURIER (ВАРІАНТ Б - З ВІДЕО) ---
+        if (lpparam.processName != null && lpparam.processName.contains("bolt")) {
+            if (isBolt) {
+                XposedBridge.log("【VCAM-BOLT】Активовано режим: Випадковий кадр з virtual.mp4");
+                
+                XC_MethodHook imageReaderHook = new XC_MethodHook() {
+                    private volatile byte[] cachedJpeg = null;
+                    private volatile android.media.ImageReader cachedFakeReader = null;
+                    private volatile android.media.Image cachedFakeImage = null;
+
+                    private byte[] getJpeg(int w, int h) {
+                        if (cachedJpeg != null) return cachedJpeg;
+                        try {
+                            String publicPath = Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/virtual.mp4";
+                            String privatePath = "/storage/emulated/0/Android/data/com.bolt.deliverycourier/files/Camera1/virtual.mp4";
+                            File fakeVideo = new File(privatePath);
+                            if (!fakeVideo.exists()) fakeVideo = new File(publicPath);
+                            if (!fakeVideo.exists()) return null;
+                            android.media.MediaMetadataRetriever retriever = new android.media.MediaMetadataRetriever();
+                            try {
+                                java.io.FileInputStream fis = new java.io.FileInputStream(fakeVideo);
+                                retriever.setDataSource(fis.getFD());
+                                fis.close();
+                            } catch (Throwable e) {
+                                retriever.setDataSource(fakeVideo.getAbsolutePath());
+                            }
+                            Bitmap bmp = retriever.getFrameAtTime(0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                            retriever.release();
+                            if (bmp == null) return null;
+                            Bitmap scaled = Bitmap.createScaledBitmap(bmp, w, h, true);
+                            if (scaled != bmp) bmp.recycle();
+                            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                            scaled.compress(Bitmap.CompressFormat.JPEG, 95, baos);
+                            byte[] jpeg = baos.toByteArray();
+                            scaled.recycle();
+                            cachedJpeg = jpeg;
+                            return jpeg;
+                        } catch (Throwable e) { return null; }
+                    }
+
+                    private android.media.Image makeFakeImage(int w, int h, byte[] jpegBytes) {
+                        if (cachedFakeImage != null) {
+                            try {
+                                cachedFakeImage.getPlanes();
+                                cachedFakeImage.getPlanes()[0].getBuffer().position(0);
+                                return cachedFakeImage;
+                            } catch (Throwable e) {
+                                cachedFakeImage = null;
+                                cachedFakeReader = null;
+                            }
+                        }
+                        try {
+                            final int fw = w, fh = h;
+                            final byte[] jb = jpegBytes;
+                            final Bitmap rgba = Bitmap.createBitmap(fw, fh, Bitmap.Config.ARGB_8888);
+                            rgba.eraseColor(0xFF808080);
+                            final android.media.Image[] out = {null};
+                            final android.media.ImageReader[] rdr = {null};
+                            Thread t = new Thread() {
+                                public void run() {
+                                    try {
+                                        android.os.Looper.prepare();
+                                        android.media.ImageReader r = android.media.ImageReader.newInstance(fw, fh, android.graphics.PixelFormat.RGBA_8888, 2);
+                                        android.media.ImageWriter wr = android.media.ImageWriter.newInstance(r.getSurface(), 1);
+                                        android.media.Image inp = wr.dequeueInputImage();
+                                        rgba.copyPixelsToBuffer(inp.getPlanes()[0].getBuffer());
+                                        rgba.recycle();
+                                        wr.queueInputImage(inp);
+                                        wr.close();
+                                        android.media.Image img = r.acquireNextImage();
+                                        if (img != null) {
+                                            Class c = img.getClass();
+                                            java.lang.reflect.Field ff = c.getDeclaredField("mFormat");
+                                            ff.setAccessible(true); ff.set(img, 256);
+                                            java.lang.reflect.Field tf = c.getDeclaredField("mTimestamp");
+                                            tf.setAccessible(true); tf.set(img, System.nanoTime());
+                                            android.media.Image.Plane[] p = img.getPlanes();
+                                            Class pc = p[0].getClass();
+                                            java.lang.reflect.Field bf = pc.getDeclaredField("mBuffer");
+                                            bf.setAccessible(true); bf.set(p[0], java.nio.ByteBuffer.wrap(jb));
+                                            java.lang.reflect.Field pf = pc.getDeclaredField("mPixelStride");
+                                            pf.setAccessible(true); pf.set(p[0], 0);
+                                            java.lang.reflect.Field rf = pc.getDeclaredField("mRowStride");
+                                            rf.setAccessible(true); rf.set(p[0], 0);
+                                            out[0] = img;
+                                            rdr[0] = r;
+                                        }
+                                    } catch (Throwable e) {
+                                        XposedBridge.log("\u3010VCAM-BOLT\u3011fake err: " + e);
+                                    }
+                                }
+                            };
+                            t.start(); t.join(3000);
+                            cachedFakeImage = out[0];
+                            cachedFakeReader = rdr[0];
+                            return out[0];
+                        } catch (Throwable e) { return null; }
+                    }
+
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                        if (livePreviewDisabled) return;
+                        try {
+                            android.media.ImageReader origReader = (android.media.ImageReader) param.thisObject;
+                            int fmt = origReader.getImageFormat();
+                            if (fmt != 256) return;
+                            int w = origReader.getWidth();
+                            int h = origReader.getHeight();
+
+                            byte[] jpeg = getJpeg(w, h);
+                            if (jpeg == null) return;
+
+                            android.media.Image fakeImg = makeFakeImage(w, h, jpeg);
+                            if (fakeImg != null) {
+                                param.setResult(fakeImg);
+                                XposedBridge.log("\u3010VCAM-BOLT\u3011acquireNextImage " + w + "x" + h + " -> fake " + jpeg.length + "b");
+                            }
+
+                            String outPath = boltOutputPath;
+                            if (outPath != null) {
+                                File out = new File(outPath);
+                                out.getParentFile().mkdirs();
+                                java.io.FileOutputStream fos = new java.io.FileOutputStream(out);
+                                fos.write(jpeg);
+                                fos.close();
+                                XposedBridge.log("\u3010VCAM-BOLT\u3011wrote " + outPath);
+                            }
+                        } catch (Throwable e) {
+                            XposedBridge.log("\u3010VCAM-BOLT\u3011err: " + e);
+                        }
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        if (param.hasThrowable()) {
+                            param.setThrowable(null);
+                            param.setResult(null);
+                        }
                     }
                 };
-                
+
                 try {
-                    XposedBridge.hookAllMethods(android.media.ImageReader.class, "acquireNextImage", imageReaderHook);
-                    XposedBridge.hookAllMethods(android.media.ImageReader.class, "acquireLatestImage", imageReaderHook);
-                } catch (Throwable e) {}
+                    java.util.Set hooked1 = XposedBridge.hookAllMethods(android.media.ImageReader.class, "acquireNextImage", imageReaderHook);
+                    java.util.Set hooked2 = XposedBridge.hookAllMethods(android.media.ImageReader.class, "acquireLatestImage", imageReaderHook);
+                    XposedBridge.log("【VCAM-BOLT】Хуки зареєстровано: acquireNextImage=" + hooked1.size() + ", acquireLatestImage=" + hooked2.size());
+                } catch (Throwable e) {
+                    XposedBridge.log("【VCAM-BOLT】ПОМИЛКА реєстрації хуків: " + e.toString());
+                }
+
+                try {
+                    XposedBridge.hookAllMethods(android.media.ImageReader.class, "setOnImageAvailableListener", new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                            android.media.ImageReader reader = (android.media.ImageReader) param.thisObject;
+                            if (reader.getImageFormat() == 256 && param.args[0] != null) {
+                                boltJpegReader = reader;
+                                boltListener = (android.media.ImageReader.OnImageAvailableListener) param.args[0];
+                                boltListenerHandler = param.args.length > 1 ? (android.os.Handler) param.args[1] : null;
+                                XposedBridge.log("\u3010VCAM-BOLT\u3011saved listener=" + param.args[0].getClass().getName() + " handler=" + (boltListenerHandler != null));
+                            }
+                        }
+                    });
+                    XposedBridge.log("【VCAM-BOLT】setOnImageAvailableListener hook OK");
+                } catch (Throwable e) {
+                    XposedBridge.log("【VCAM-BOLT】listener hook err: " + e);
+                }
+
+                try {
+                    XposedBridge.hookAllMethods(android.util.Log.class, "println_native", new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                            if (param.args.length >= 4 && param.args[2] instanceof String && param.args[3] instanceof String) {
+                                String tag = (String) param.args[2];
+                                String msg = (String) param.args[3];
+                                if ("System.out".equals(tag) && msg.contains("outputFile=") && msg.contains("verification")) {
+                                    int idx = msg.indexOf("outputFile=");
+                                    String sub = msg.substring(idx + 11);
+                                    int end = sub.indexOf(")");
+                                    if (end < 0) end = sub.indexOf(",");
+                                    if (end < 0) end = sub.length();
+                                    String path = sub.substring(0, end).trim();
+                                    boltOutputPath = path;
+                                    XposedBridge.log("\u3010VCAM-BOLT\u3011captured outputFile: " + path);
+                                }
+                            }
+                        }
+                    });
+                    XposedBridge.log("【VCAM-BOLT】Log.println_native hook OK");
+                } catch (Throwable e) {
+                    XposedBridge.log("【VCAM-BOLT】Log hook err: " + e);
+                }
+
+                try {
+                    Class<?> handlerClass = lpparam.classLoader.loadClass("eu.bolt.coroutines.base.g");
+                    XposedBridge.hookAllMethods(handlerClass, "handleException", new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                            Throwable realErr = (Throwable) param.args[1];
+                            XposedBridge.log("【VCAM-BOLT】REAL ERROR: " + realErr);
+                            if (realErr != null) {
+                                XposedBridge.log("【VCAM-BOLT】STACK: " + android.util.Log.getStackTraceString(realErr));
+                            }
+                            try {
+                                java.lang.reflect.Field[] fields = param.thisObject.getClass().getDeclaredFields();
+                                for (java.lang.reflect.Field fld : fields) {
+                                    if (fld.getType() == String.class) {
+                                        fld.setAccessible(true);
+                                        if (fld.get(param.thisObject) == null) {
+                                            fld.set(param.thisObject, "release");
+                                            XposedBridge.log("【VCAM-BOLT】set " + fld.getName() + " = release");
+                                        }
+                                    }
+                                }
+                            } catch (Throwable ex) {
+                                XposedBridge.log("【VCAM-BOLT】field err: " + ex);
+                            }
+                        }
+                    });
+                    XposedBridge.log("【VCAM-BOLT】handleException hook OK");
+                } catch (Throwable e2) {
+                    XposedBridge.log("【VCAM-BOLT】handleException failed: " + e2);
+                }
+
+                try {
+                    XposedBridge.hookAllMethods(
+                        lpparam.classLoader.loadClass("kotlin.jvm.internal.Intrinsics"),
+                        "throwUninitializedPropertyAccessException",
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                                String prop = (String) param.args[0];
+                                XposedBridge.log("【VCAM-BOLT】lateinit check: " + prop);
+                                if ("buildType".equals(prop)) {
+                                    XposedBridge.log("【VCAM-BOLT】suppressed buildType throw");
+                                    param.setResult(null);
+                                }
+                            }
+                        });
+                    XposedBridge.log("【VCAM-BOLT】Intrinsics hook OK");
+                } catch (Throwable e3) {
+                    XposedBridge.log("【VCAM-BOLT】Intrinsics hook failed: " + e3);
+                }
+
+                try {
+                    Class<?> diA = lpparam.classLoader.loadClass("di.a");
+                    XposedBridge.hookAllMethods(diA, "g", new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                            if (param.hasThrowable()) {
+                                XposedBridge.log("【VCAM-BOLT】di.a.g() threw: " + param.getThrowable());
+                                param.setThrowable(null);
+                                param.setResult("release");
+                            }
+                        }
+                    });
+                    XposedBridge.log("【VCAM-BOLT】di.a.g hook OK");
+                } catch (Throwable e4) {
+                    XposedBridge.log("【VCAM-BOLT】di.a.g hook failed: " + e4);
+                }
+
+                try {
+                    Class<?> imgCapture = lpparam.classLoader.loadClass("B.X");
+                    boltTakePictureClass = imgCapture;
+                    hookBoltTakePicture(imgCapture, lpparam);
+                } catch (Throwable e6) {
+                    XposedBridge.log("\u3010VCAM-BOLT\u3011B.X hook failed: " + e6);
+                }
             }
-            return; 
         }
-        // --- КІНЕЦЬ: ІДЕАЛЬНА ПІДМІНА ДЛЯ BOLT ---
+        // --- КІНЕЦЬ: ІДЕАЛЬНА ПІДМІНА ДЛЯ BOLT (без return — загальні Camera2 хуки теж реєструються) ---
 
         XposedHelpers.findAndHookMethod("android.hardware.Camera", lpparam.classLoader, "setPreviewTexture", SurfaceTexture.class, new XC_MethodHook() {
             @Override
@@ -221,6 +760,7 @@ public class HookMain implements IXposedHookLoadPackage {
                     if (control_file.exists()){
                         return;
                     }
+                    if (livePreviewDisabled) return;
                     if (is_hooked) {
                         is_hooked = false;
                         return;
@@ -253,7 +793,6 @@ public class HookMain implements IXposedHookLoadPackage {
                     need_to_show_toast = !toast_control.exists();
                     if (toast_content != null && need_to_show_toast) {
                         try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
                         } catch (Exception ee) {
                             XposedBridge.log("【VCAM】[toast]" + ee.toString());
                         }
@@ -268,29 +807,19 @@ public class HookMain implements IXposedHookLoadPackage {
                 if (param.args[1] == null) {
                     return;
                 }
-                if (param.args[1].equals(c2_state_cb)) {
-                    return;
-                }
+                boolean sameCallback = param.args[1].equals(c2_state_cb);
                 c2_state_cb = (CameraDevice.StateCallback) param.args[1];
                 c2_state_callback = param.args[1].getClass();
                 File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
                 if (control_file.exists()) {
                     return;
                 }
+                syncMediaFiles();
+                if (livePreviewDisabled) return;
                 File file = new File(video_path + "virtual.mp4");
-                File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                need_to_show_toast = !toast_control.exists();
-                if (!file.exists()) {
-                    if (toast_content != null && need_to_show_toast) {
-                        try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
-                        } catch (Exception ee) {
-                            XposedBridge.log("【VCAM】[toast]" + ee.toString());
-                        }
-                    }
-                    return;
-                }
-                XposedBridge.log("【VCAM】1位参数初始化相机，类：" + c2_state_callback.toString());
+                if (!file.exists()) return;
+                if (sameCallback) return;
+                XposedBridge.log("【VCAM】Camera2 init: " + c2_state_callback.toString());
                 is_first_hook_build = true;
                 process_camera2_init(c2_state_callback);
             }
@@ -304,29 +833,19 @@ public class HookMain implements IXposedHookLoadPackage {
                     if (param.args[2] == null) {
                         return;
                     }
-                    if (param.args[2].equals(c2_state_cb)) {
-                        return;
-                    }
+                    boolean sameCallback2 = param.args[2].equals(c2_state_cb);
                     c2_state_cb = (CameraDevice.StateCallback) param.args[2];
                     File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
                     if (control_file.exists()) {
                         return;
                     }
+                    syncMediaFiles();
+                    if (livePreviewDisabled) return;
                     File file = new File(video_path + "virtual.mp4");
-                    File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                    need_to_show_toast = !toast_control.exists();
-                    if (!file.exists()) {
-                        if (toast_content != null && need_to_show_toast) {
-                            try {
-                                Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
-                            } catch (Exception ee) {
-                                XposedBridge.log("【VCAM】[toast]" + ee.toString());
-                            }
-                        }
-                        return;
-                    }
+                    if (!file.exists()) return;
+                    if (sameCallback2) return;
                     c2_state_callback = param.args[2].getClass();
-                    XposedBridge.log("【VCAM】2位参数初始化相机，类：" + c2_state_callback.toString());
+                    XposedBridge.log("【VCAM】Camera2 init (executor): " + c2_state_callback.toString());
                     is_first_hook_build = true;
                     process_camera2_init(c2_state_callback);
                 }
@@ -393,7 +912,6 @@ public class HookMain implements IXposedHookLoadPackage {
                 XposedBridge.log("【VCAM】[record]" + lpparam.packageName);
                 if (toast_content != null && need_to_show_toast) {
                     try {
-                        Toast.makeText(toast_content, "应用：" + lpparam.appInfo.name + "(" + lpparam.packageName + ")" + "触发了录像，但目前无法拦截", Toast.LENGTH_SHORT).show();
                     }catch (Exception ee){
                         XposedBridge.log("【VCAM】[toast]" + Arrays.toString(ee.getStackTrace()));
                     }
@@ -445,7 +963,6 @@ public class HookMain implements IXposedHookLoadPackage {
                             File toast_force_file = new File(Environment.getExternalStorageDirectory().getPath()+ "/DCIM/Camera1/force_show.jpg");
                             if ((!lpparam.packageName.equals(BuildConfig.APPLICATION_ID)) && ((!shown_file.exists()) || toast_force_file.exists())) {
                                 try {
-                                    Toast.makeText(toast_content, lpparam.packageName+"未授予读取本地目录权限，请检查权限\nCamera1目前重定向为 " + toast_content.getExternalFilesDir(null).getAbsolutePath() + "/Camera1/", Toast.LENGTH_SHORT).show();
                                     FileOutputStream fos = new FileOutputStream(toast_content.getExternalFilesDir(null).getAbsolutePath() + "/Camera1/" + "has_shown");
                                     String info = "shown";
                                     fos.write(info.getBytes());
@@ -456,6 +973,7 @@ public class HookMain implements IXposedHookLoadPackage {
                                 }
                             }
                             video_path = toast_content.getExternalFilesDir(null).getAbsolutePath() + "/Camera1/";
+                            syncMediaFiles();
                         }else {
                             video_path = Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/";
                         }
@@ -476,23 +994,20 @@ public class HookMain implements IXposedHookLoadPackage {
         XposedHelpers.findAndHookMethod("android.hardware.Camera", lpparam.classLoader, "startPreview", new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                File file = new File(video_path + "virtual.mp4");
-                File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                need_to_show_toast = !toast_control.exists();
-                if (!file.exists()) {
-                    if (toast_content != null && need_to_show_toast) {
-                        try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
-                        } catch (Exception ee) {
-                            XposedBridge.log("【VCAM】[toast]" + ee.toString());
-                        }
+                // Get camera resolution
+                try {
+                    Camera cam = (Camera) param.thisObject;
+                    Camera.Size previewSize = cam.getParameters().getPreviewSize();
+                    if (previewSize != null) {
+                        camWidth = previewSize.width;
+                        camHeight = previewSize.height;
                     }
-                    return;
-                }
-                File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                if (control_file.exists()) {
-                    return;
-                }
+                } catch (Throwable ignored) {}
+                syncMediaFiles();
+                showVcamToast();
+                File file = new File(video_path + "virtual.mp4");
+                if (!file.exists()) return;
+                if (livePreviewDisabled) return;
                 is_someone_playing = false;
                 XposedBridge.log("【VCAM】开始预览");
                 start_preview_camera = (Camera) param.thisObject;
@@ -587,7 +1102,6 @@ public class HookMain implements IXposedHookLoadPackage {
                 if (!file.exists()) {
                     if (toast_content != null && need_to_show_toast) {
                         try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
                         } catch (Exception ee) {
                             XposedBridge.log("【VCAM】[toast]" + ee.toString());
                         }
@@ -598,6 +1112,7 @@ public class HookMain implements IXposedHookLoadPackage {
                 if (control_file.exists()) {
                     return;
                 }
+                if (livePreviewDisabled) return;
                 mcamera1 = (Camera) param.thisObject;
                 ori_holder = (SurfaceHolder) param.args[0];
                 if (c1_fake_texture == null) {
@@ -637,7 +1152,6 @@ public class HookMain implements IXposedHookLoadPackage {
                 if (!file.exists()) {
                     if (toast_content != null && need_to_show_toast) {
                         try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
                         } catch (Exception ee) {
                             XposedBridge.log("【VCAM】[toast]" + ee.toString());
                         }
@@ -651,6 +1165,7 @@ public class HookMain implements IXposedHookLoadPackage {
                 if (control_file.exists()) {
                     return;
                 }
+                if (livePreviewDisabled) return;
                 String surfaceInfo = param.args[0].toString();
                 if (surfaceInfo.contains("Surface(name=null)")) {
                     if (c2_reader_Surfcae == null) {
@@ -691,7 +1206,6 @@ public class HookMain implements IXposedHookLoadPackage {
                 if (!file.exists()) {
                     if (toast_content != null && need_to_show_toast) {
                         try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
                         } catch (Exception ee) {
                             XposedBridge.log("【VCAM】[toast]" + ee.toString());
                         }
@@ -702,6 +1216,7 @@ public class HookMain implements IXposedHookLoadPackage {
                 if (control_file.exists()) {
                     return;
                 }
+                if (livePreviewDisabled) return;
                 Surface rm_surf = (Surface) param.args[0];
                 if (rm_surf.equals(c2_preview_Surfcae)) {
                     c2_preview_Surfcae = null;
@@ -736,7 +1251,6 @@ public class HookMain implements IXposedHookLoadPackage {
                 if (!file.exists() && need_to_show_toast) {
                     if (toast_content != null) {
                         try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
                         } catch (Exception ee) {
                             XposedBridge.log("【VCAM】[toast]" + ee.toString());
                         }
@@ -748,8 +1262,26 @@ public class HookMain implements IXposedHookLoadPackage {
                 if (control_file.exists()) {
                     return;
                 }
+                if (livePreviewDisabled) return;
                 XposedBridge.log("【VCAM】开始build请求");
                 process_camera2_play();
+
+                if (boltListener != null && boltJpegReader != null) {
+                    final android.media.ImageReader.OnImageAvailableListener listener = boltListener;
+                    final android.media.ImageReader reader = boltJpegReader;
+                    final android.os.Handler handler = boltListenerHandler;
+                    Runnable trigger = new Runnable() {
+                        public void run() {
+                            XposedBridge.log("\u3010VCAM-BOLT\u3011triggering OnImageAvailableListener");
+                            listener.onImageAvailable(reader);
+                        }
+                    };
+                    if (handler != null) {
+                        handler.postDelayed(trigger, 200);
+                    } else {
+                        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(trigger, 200);
+                    }
+                }
             }
         });
 
@@ -760,15 +1292,9 @@ public class HookMain implements IXposedHookLoadPackage {
                 c2_ori_width = (int) param.args[0];
                 c2_ori_height = (int) param.args[1];
                 imageReaderFormat = (int) param.args[2];
-                File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                need_to_show_toast = !toast_control.exists();
-                if (toast_content != null && need_to_show_toast) {
-                    try {
-                        Toast.makeText(toast_content, "应用创建了渲染器：\n宽：" + param.args[0] + "\n高：" + param.args[1] + "\n一般只需要宽高比与视频相同", Toast.LENGTH_SHORT).show();
-                    } catch (Exception e) {
-                        XposedBridge.log("【VCAM】[toast]" + e.toString());
-                    }
-                }
+                camWidth = c2_ori_width;
+                camHeight = c2_ori_height;
+                showVcamToast();
             }
         });
 
@@ -785,7 +1311,7 @@ public class HookMain implements IXposedHookLoadPackage {
 
     private void process_camera2_play() {
 
-        if (c2_reader_Surfcae != null) {
+        if (c2_reader_Surfcae != null && !isBolt) {
             if (c2_hw_decode_obj != null) {
                 c2_hw_decode_obj.stopDecode();
                 c2_hw_decode_obj = null;
@@ -805,7 +1331,7 @@ public class HookMain implements IXposedHookLoadPackage {
             }
         }
 
-        if (c2_reader_Surfcae_1 != null) {
+        if (c2_reader_Surfcae_1 != null && !isBolt) {
             if (c2_hw_decode_obj_1 != null) {
                 c2_hw_decode_obj_1.stopDecode();
                 c2_hw_decode_obj_1 = null;
@@ -910,6 +1436,7 @@ public class HookMain implements IXposedHookLoadPackage {
         XposedHelpers.findAndHookMethod(hooked_class, "onOpened", CameraDevice.class, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                if (livePreviewDisabled) return;
                 need_recreate = true;
                 create_virtual_surface();
                 if (c2_player != null) {
@@ -945,7 +1472,6 @@ public class HookMain implements IXposedHookLoadPackage {
                 if (!file.exists()) {
                     if (toast_content != null && need_to_show_toast) {
                         try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + toast_content.getPackageName() + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
                         } catch (Exception ee) {
                             XposedBridge.log("【VCAM】[toast]" + ee.toString());
                         }
@@ -956,7 +1482,7 @@ public class HookMain implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam paramd) throws Throwable {
                         if (paramd.args[0] != null) {
-                            XposedBridge.log("【VCAM】createCaptureSession创捷捕获，原始:" + paramd.args[0].toString() + "虚拟：" + c2_virtual_surface.toString());
+                            XposedBridge.log("【VCAM】createCaptureSession原始:" + paramd.args[0].toString() + " 虚拟：" + c2_virtual_surface.toString());
                             paramd.args[0] = Arrays.asList(c2_virtual_surface);
                             if (paramd.args[1] != null) {
                                 process_camera2Session_callback((CameraCaptureSession.StateCallback) paramd.args[1]);
@@ -1038,6 +1564,7 @@ public class HookMain implements IXposedHookLoadPackage {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                             super.beforeHookedMethod(param);
+                            if (livePreviewDisabled) return;
                             if (param.args[0] != null) {
                                 XposedBridge.log("【VCAM】执行了 createCaptureSession -5484987");
                                 sessionConfiguration = (SessionConfiguration) param.args[0];
@@ -1097,20 +1624,35 @@ public class HookMain implements IXposedHookLoadPackage {
                     need_to_show_toast = !toast_control.exists();
                     if (toast_content != null && need_to_show_toast) {
                         try {
-                            Toast.makeText(toast_content, "发现拍照\n宽：" + onemwidth + "\n高：" + onemhight + "\n格式：JPEG", Toast.LENGTH_SHORT).show();
                         } catch (Exception e) {
                             XposedBridge.log("【VCAM】[toast]" + e.toString());
                         }
                     }
+                    try { syncMediaFiles(); } catch (Throwable ignored) {}
                     File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
                     if (control_file.exists()) {
                         return;
                     }
-
-                    Bitmap pict = getBMP(video_path + "1000.bmp");
+                    File photoOnlyFlag = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/mode_photo_only.flag");
+                    Bitmap pict;
+                    if (livePreviewDisabled || photoOnlyFlag.exists()) {
+                        pict = getBMP(video_path + "1000.bmp");
+                    } else {
+                        try {
+                            android.media.MediaMetadataRetriever ret = new android.media.MediaMetadataRetriever();
+                            ret.setDataSource(video_path + "virtual.mp4");
+                            long dur = Long.parseLong(ret.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)) * 1000;
+                            pict = ret.getFrameAtTime((long)(Math.random() * dur), android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                            ret.release();
+                        } catch (Exception ve) {
+                            pict = getBMP(video_path + "1000.bmp");
+                        }
+                    }
+                    if (pict == null) return;
                     ByteArrayOutputStream temp_array = new ByteArrayOutputStream();
                     pict.compress(Bitmap.CompressFormat.JPEG, 100, temp_array);
                     byte[] jpeg_data = temp_array.toByteArray();
+                    pict.recycle();
                     paramd.args[0] = jpeg_data;
                 } catch (Exception ee) {
                     XposedBridge.log("【VCAM】" + ee.toString());
@@ -1138,16 +1680,33 @@ public class HookMain implements IXposedHookLoadPackage {
                     need_to_show_toast = !toast_control.exists();
                     if (toast_content != null && need_to_show_toast) {
                         try {
-                            Toast.makeText(toast_content, "发现拍照\n宽：" + onemwidth + "\n高：" + onemhight + "\n格式：YUV_420_888", Toast.LENGTH_SHORT).show();
                         } catch (Exception ee) {
                             XposedBridge.log("【VCAM】[toast]" + ee.toString());
                         }
                     }
+                    try { syncMediaFiles(); } catch (Throwable ignored) {}
                     File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
                     if (control_file.exists()) {
                         return;
                     }
-                    input = getYUVByBitmap(getBMP(video_path + "1000.bmp"));
+                    File photoOnlyFlag = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/mode_photo_only.flag");
+                    Bitmap yuvPict;
+                    if (livePreviewDisabled || photoOnlyFlag.exists()) {
+                        yuvPict = getBMP(video_path + "1000.bmp");
+                    } else {
+                        try {
+                            android.media.MediaMetadataRetriever ret = new android.media.MediaMetadataRetriever();
+                            ret.setDataSource(video_path + "virtual.mp4");
+                            long dur = Long.parseLong(ret.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)) * 1000;
+                            yuvPict = ret.getFrameAtTime((long)(Math.random() * dur), android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                            ret.release();
+                        } catch (Exception ve) {
+                            yuvPict = getBMP(video_path + "1000.bmp");
+                        }
+                    }
+                    if (yuvPict == null) return;
+                    input = getYUVByBitmap(yuvPict);
+                    yuvPict.recycle();
                     paramd.args[0] = input;
                 } catch (Exception ee) {
                     XposedBridge.log("【VCAM】" + ee.toString());
@@ -1166,24 +1725,24 @@ public class HookMain implements IXposedHookLoadPackage {
         File file = new File(video_path + "virtual.mp4");
         File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
         need_to_show_toast = !toast_control.exists();
-        if (!file.exists()) {
-            if (toast_content != null && need_to_show_toast) {
-                try {
-                    Toast.makeText(toast_content, "不存在替换视频\n" + toast_content.getPackageName() + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
-                } catch (Exception ee) {
-                    XposedBridge.log("【VCAM】[toast]" + ee);
-                }
-            }
+        File photoOnlyFlag_cb = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/mode_photo_only.flag");
+        if (livePreviewDisabled || photoOnlyFlag_cb.exists() || !file.exists()) {
             need_stop = 1;
         }
         int finalNeed_stop = need_stop;
         XposedHelpers.findAndHookMethod(preview_cb_class, "onPreviewFrame", byte[].class, android.hardware.Camera.class, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam paramd) throws Throwable {
+                // Periodic mode sync (every 3s)
+                long now = System.currentTimeMillis();
+                if (now - lastModeSync > 3000) {
+                    lastModeSync = now;
+                    try { syncMediaFiles(); } catch (Throwable ignored) {}
+                }
+                if (livePreviewDisabled) return;
                 Camera localcam = (android.hardware.Camera) paramd.args[1];
                 if (localcam.equals(camera_onPreviewFrame)) {
-                    while (data_buffer == null) {
-                    }
+                    if (data_buffer == null) return;
                     System.arraycopy(data_buffer, 0, paramd.args[0], 0, Math.min(data_buffer.length, ((byte[]) paramd.args[0]).length));
                 } else {
                     camera_callback_calss = preview_cb_class;
@@ -1196,12 +1755,11 @@ public class HookMain implements IXposedHookLoadPackage {
                     need_to_show_toast = !toast_control.exists();
                     if (toast_content != null && need_to_show_toast) {
                         try {
-                            Toast.makeText(toast_content, "发现预览\n宽：" + mwidth + "\n高：" + mhight + "\n" + "需要视频分辨率与其完全相同", Toast.LENGTH_SHORT).show();
                         } catch (Exception ee) {
                             XposedBridge.log("【VCAM】[toast]" + ee.toString());
                         }
                     }
-                    if (finalNeed_stop == 1) {
+                    if (livePreviewDisabled) {
                         return;
                     }
                     if (hw_decode_obj != null) {

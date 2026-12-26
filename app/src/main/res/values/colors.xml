@@ -1,10 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="purple_200">#FFBB86FC</color>
-    <color name="purple_500">#FF6200EE</color>
-    <color name="purple_700">#FF3700B3</color>
-    <color name="teal_200">#FF03DAC5</color>
-    <color name="teal_700">#FF018786</color>
+    <color name="bg_dark">#FF121212</color>
+    <color name="card_dark">#FF1E1E2E</color>
+    <color name="card_border">#FF2A2A3A</color>
+    <color name="accent">#FF7C6BFF</color>
+    <color name="accent_dim">#33776BFF</color>
+    <color name="text_primary">#FFEBEBEB</color>
+    <color name="text_secondary">#FF9E9E9E</color>
+    <color name="text_hint">#FF666666</color>
+    <color name="success">#FF4CAF50</color>
+    <color name="error">#FFEF5350</color>
+    <color name="warning">#FFFFB74D</color>
+    <color name="divider">#FF2A2A3A</color>
+    <color name="button_bg">#FF7C6BFF</color>
+    <color name="button_text">#FFFFFFFF</color>
+    <color name="thumb_on">#FF7C6BFF</color>
+    <color name="thumb_off">#FF555555</color>
+    <color name="track_on">#667C6BFF</color>
+    <color name="track_off">#44555555</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
 </resources>

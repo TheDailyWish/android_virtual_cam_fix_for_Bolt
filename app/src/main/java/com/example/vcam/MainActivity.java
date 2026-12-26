@@ -1,257 +1,697 @@
 package com.example.vcam;
 
-
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.Application;
-import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.drawable.Drawable;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
-import android.util.Log;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.view.LayoutInflater;
+import android.view.View;
 import android.widget.Button;
-import android.widget.CompoundButton;
+import android.widget.EditText;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.Toast;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.FileReader;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
 
 public class MainActivity extends Activity {
 
-    private Switch force_show_switch;
-    private Switch disable_switch;
-    private Switch play_sound_switch;
-    private Switch force_private_dir;
-    private Switch disable_toast_switch;
+    private static final int REQ_PICK_VIDEO = 100;
+    private static final int REQ_PICK_PHOTO = 101;
+    private static final String TARGETS_FILE = "target_apps.txt";
 
-    @Override
-    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (grantResults.length > 0) {
-            if (grantResults[0] == PackageManager.PERMISSION_DENIED) {
-                Toast.makeText(MainActivity.this, R.string.permission_lack_warn, Toast.LENGTH_SHORT).show();
-            }else {
-                File camera_dir = new File (Environment.getExternalStorageDirectory().getAbsolutePath()+"/DCIM/Camera1/");
-                if (!camera_dir.exists()){
-                    camera_dir.mkdir();
+    private static final String MODE_FILE = "mode_photo_only.flag";
+
+    private RadioGroup rgMode;
+    private RadioButton rbModeLive, rbModePhoto;
+    private Switch swNoToast;
+    private ImageView ivVideoThumb, ivPhotoThumb;
+    private TextView tvVideoEmpty, tvPhotoEmpty;
+    private TextView tvVideoName, tvVideoInfo, tvVideoDuration;
+    private TextView tvPhotoName, tvPhotoInfo;
+    private TextView tvStatus, tvPath, tvCamRes, tvTargetsHint;
+    private View statusDot;
+    private LinearLayout llTargetsContainer;
+
+    private String mediaDir;
+    private final List<String> targetPackages = new ArrayList<>();
+
+    private static volatile Thread fileServerThread;
+
+    private void startFileServer() {
+        if (fileServerThread != null && fileServerThread.isAlive()) return;
+        final File dir = new File(getFilesDir(), "Camera1");
+        fileServerThread = new Thread(() -> {
+            try {
+                ServerSocket ss = new ServerSocket(18294, 2, InetAddress.getByName("127.0.0.1"));
+                while (!Thread.currentThread().isInterrupted()) {
+                    try {
+                        Socket c = ss.accept();
+                        byte[] nameBuf = new byte[256];
+                        int n = c.getInputStream().read(nameBuf);
+                        if (n <= 0) { c.close(); continue; }
+                        String name = new String(nameBuf, 0, n).trim();
+                        if (name.startsWith("camres:")) {
+                            // Hook reports camera resolution, e.g. "camres:1280x720"
+                            try {
+                                String res = name.substring(7);
+                                File resFile = new File(dir, "camres.txt");
+                                FileOutputStream rfos = new FileOutputStream(resFile);
+                                rfos.write(res.getBytes());
+                                rfos.close();
+                            } catch (Exception ignored) {}
+                            c.close(); continue;
+                        }
+                        File f = new File(dir, name);
+                        OutputStream out = c.getOutputStream();
+                        if (f.exists() && f.length() > 0) {
+                            long sz = f.length();
+                            out.write(new byte[]{
+                                (byte)(sz>>56),(byte)(sz>>48),(byte)(sz>>40),(byte)(sz>>32),
+                                (byte)(sz>>24),(byte)(sz>>16),(byte)(sz>>8),(byte)sz});
+                            FileInputStream fis = new FileInputStream(f);
+                            byte[] buf = new byte[8192];
+                            int r; while ((r = fis.read(buf)) > 0) out.write(buf, 0, r);
+                            fis.close();
+                        } else {
+                            out.write(new byte[8]);
+                        }
+                        out.flush(); c.close();
+                    } catch (Exception ignored) {}
                 }
+            } catch (Exception e) {
+                android.util.Log.e("VCAM", "FileServer: " + e);
             }
-        }
-    }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        sync_statue_with_files();
+        });
+        fileServerThread.setDaemon(true);
+        fileServerThread.start();
     }
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
+        startFileServer();
 
-        Button repo_button = findViewById(R.id.button);
-        force_show_switch = findViewById(R.id.switch1);
-        disable_switch = findViewById(R.id.switch2);
-        play_sound_switch = findViewById(R.id.switch3);
-        force_private_dir = findViewById(R.id.switch4);
-        disable_toast_switch = findViewById(R.id.switch5);
+        statusDot = findViewById(R.id.status_dot);
+        tvStatus = findViewById(R.id.tv_status);
+        tvPath = findViewById(R.id.tv_path);
+        tvCamRes = findViewById(R.id.tv_cam_res);
 
+        ivVideoThumb = findViewById(R.id.iv_video_thumb);
+        tvVideoEmpty = findViewById(R.id.tv_video_empty);
+        tvVideoName = findViewById(R.id.tv_video_name);
+        tvVideoInfo = findViewById(R.id.tv_video_info);
+        tvVideoDuration = findViewById(R.id.tv_video_duration);
 
+        ivPhotoThumb = findViewById(R.id.iv_photo_thumb);
+        tvPhotoEmpty = findViewById(R.id.tv_photo_empty);
+        tvPhotoName = findViewById(R.id.tv_photo_name);
+        tvPhotoInfo = findViewById(R.id.tv_photo_info);
 
-        sync_statue_with_files();
+        swNoToast = findViewById(R.id.sw_no_toast);
 
-        repo_button.setOnClickListener(v -> {
+        llTargetsContainer = findViewById(R.id.ll_targets_container);
+        tvTargetsHint = findViewById(R.id.tv_targets_hint);
 
-            Uri uri = Uri.parse("https://github.com/w2016561536/android_virtual_cam");
-            Intent intent = new Intent(Intent.ACTION_VIEW, uri);
-            startActivity(intent);
-        });
+        rgMode = findViewById(R.id.rg_mode);
+        rbModeLive = findViewById(R.id.rb_mode_live);
+        rbModePhoto = findViewById(R.id.rb_mode_photo);
 
-        Button repo_button_chinamainland = findViewById(R.id.button2);
-        repo_button_chinamainland.setOnClickListener(view -> {
-            Uri uri = Uri.parse("https://gitee.com/w2016561536/android_virtual_cam");
-            Intent intent = new Intent(Intent.ACTION_VIEW, uri);
-            startActivity(intent);
-        });
+        Button btnPickVideo = findViewById(R.id.btn_pick_video);
+        Button btnPickPhoto = findViewById(R.id.btn_pick_photo);
+        Button btnAddTarget = findViewById(R.id.btn_add_target);
 
-        disable_switch.setOnCheckedChangeListener((compoundButton, b) -> {
-            if (compoundButton.isPressed()) {
-                if (!has_permission()) {
-                    request_permission();
+        btnPickVideo.setOnClickListener(v -> pickFile("video/*", REQ_PICK_VIDEO));
+        btnPickPhoto.setOnClickListener(v -> pickFile("image/*", REQ_PICK_PHOTO));
+        btnAddTarget.setOnClickListener(v -> showAppPicker());
+
+        rgMode.setOnCheckedChangeListener((group, checkedId) -> {
+            if (!ensurePermission()) return;
+            ensureDir();
+            File modeFile = new File(mediaDir, MODE_FILE);
+            try {
+                if (checkedId == R.id.rb_mode_photo) {
+                    if (!modeFile.exists()) modeFile.createNewFile();
                 } else {
-                    File disable_file = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/disable.jpg");
-                    if (disable_file.exists() != b){
-                        if (b){
-                            try {
-                                disable_file.createNewFile();
-                            } catch (IOException e) {
-                                e.printStackTrace();
-                            }
-                        }else {
-                            disable_file.delete();
-                        }
-                    }
+                    if (modeFile.exists()) modeFile.delete();
                 }
-                sync_statue_with_files();
+            } catch (IOException e) {
+                Toast.makeText(this, "Помилка: " + e.getMessage(), Toast.LENGTH_SHORT).show();
             }
+            writeModeFile();
+            Toast.makeText(this, "Перезапустіть камеру в цільовому додатку", Toast.LENGTH_LONG).show();
         });
 
-        force_show_switch.setOnCheckedChangeListener((compoundButton, b) -> {
-            if (compoundButton.isPressed()) {
-                if (!has_permission()) {
-                    request_permission();
-                } else {
-                    File force_show_switch = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/force_show.jpg");
-                    if (force_show_switch.exists() != b){
-                        if (b){
-                            try {
-                                force_show_switch.createNewFile();
-                            } catch (IOException e) {
-                                e.printStackTrace();
-                            }
-                        }else {
-                            force_show_switch.delete();
-                        }
-                    }
-                }
-                sync_statue_with_files();
-            }
+        swNoToast.setOnCheckedChangeListener((btn, checked) -> {
+            if (!btn.isPressed()) return;
+            tintSwitch(swNoToast, checked);
+            writeModeFile();
         });
 
-        play_sound_switch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            @Override
-            public void onCheckedChanged(CompoundButton compoundButton, boolean b) {
-                if (compoundButton.isPressed()) {
-                    if (!has_permission()) {
-                        request_permission();
-                    } else {
-                        File play_sound_switch = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/no-silent.jpg");
-                        if (play_sound_switch.exists() != b){
-                            if (b){
-                                try {
-                                    play_sound_switch.createNewFile();
-                                } catch (IOException e) {
-                                    e.printStackTrace();
-                                }
-                            }else {
-                                play_sound_switch.delete();
-                            }
-                        }
-                    }
-                    sync_statue_with_files();
-                }
-            }
-        });
-
-        force_private_dir.setOnCheckedChangeListener((compoundButton, b) -> {
-            if (compoundButton.isPressed()) {
-                if (!has_permission()) {
-                    request_permission();
-                } else {
-                    File force_private_dir = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/private_dir.jpg");
-                    if (force_private_dir.exists() != b){
-                        if (b){
-                            try {
-                                force_private_dir.createNewFile();
-                            } catch (IOException e) {
-                                e.printStackTrace();
-                            }
-                        }else {
-                            force_private_dir.delete();
-                        }
-                    }
-                }
-                sync_statue_with_files();
-            }
-        });
-
-
-        disable_toast_switch.setOnCheckedChangeListener((compoundButton, b) -> {
-            if (compoundButton.isPressed()) {
-                if (!has_permission()) {
-                    request_permission();
-                } else {
-                    File disable_toast_file = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/no_toast.jpg");
-                    if (disable_toast_file.exists() != b){
-                        if (b){
-                            try {
-                                disable_toast_file.createNewFile();
-                            } catch (IOException e) {
-                                e.printStackTrace();
-                            }
-                        }else {
-                            disable_toast_file.delete();
-                        }
-                    }
-                }
-                sync_statue_with_files();
-            }
-        });
-
+        resolveMediaDir();
+        loadTargets();
+        syncUI();
     }
 
-    private void request_permission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            if (this.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_DENIED
-                    || this.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_DENIED) {
-                AlertDialog.Builder builder = new AlertDialog.Builder(MainActivity.this);
-                builder.setTitle(R.string.permission_lack_warn);
-                builder.setMessage(R.string.permission_description);
+    @Override
+    protected void onResume() {
+        super.onResume();
+        resolveMediaDir();
+        syncUI();
+    }
 
-                builder.setNegativeButton(R.string.negative, (dialogInterface, i) -> Toast.makeText(MainActivity.this, R.string.permission_lack_warn, Toast.LENGTH_SHORT).show());
-
-                builder.setPositiveButton(R.string.positive, (dialogInterface, i) -> requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1));
-                builder.show();
-            }
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            resolveMediaDir();
+            ensureDir();
+            syncUI();
+        } else {
+            Toast.makeText(this, "Потрібен дозвіл на зберігання", Toast.LENGTH_SHORT).show();
         }
     }
 
-    private boolean has_permission() {
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+
+        Uri uri = data.getData();
+        String destName = (requestCode == REQ_PICK_VIDEO) ? "virtual.mp4" : "1000.bmp";
+        File destFile = new File(mediaDir, destName);
+
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             OutputStream out = new FileOutputStream(destFile)) {
+            byte[] buf = new byte[8192];
+            int len;
+            while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
+            Toast.makeText(this, "Збережено: " + destName, Toast.LENGTH_SHORT).show();
+            // Auto-resize photo to match camera resolution
+            if ("1000.bmp".equals(destName)) {
+                autoResizePhoto(destFile);
+            }
+            // Also save to internal storage and grant URI permission to target apps
+            saveToInternalAndGrant(uri, destName);
+        } catch (Exception e) {
+            Toast.makeText(this, "Помилка: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+        syncUI();
+    }
+
+    // ── Target apps ──
+
+    private void loadTargets() {
+        targetPackages.clear();
+        File f = new File(mediaDir, TARGETS_FILE);
+        if (!f.exists()) return;
+        try (BufferedReader br = new BufferedReader(new FileReader(f))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                line = line.trim();
+                if (!line.isEmpty()) targetPackages.add(line);
+            }
+        } catch (IOException ignored) {}
+    }
+
+    private void saveTargets() {
+        ensureDir();
+        File f = new File(mediaDir, TARGETS_FILE);
+        if (targetPackages.isEmpty()) {
+            f.delete();
+            return;
+        }
+        try (PrintWriter pw = new PrintWriter(new FileOutputStream(f))) {
+            for (String pkg : targetPackages) pw.println(pkg);
+        } catch (IOException e) {
+            Toast.makeText(this, "Помилка збереження: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void addTarget(String pkg) {
+        if (targetPackages.contains(pkg)) return;
+        targetPackages.add(pkg);
+        saveTargets();
+        refreshTargetsList();
+    }
+
+    private void removeTarget(String pkg) {
+        targetPackages.remove(pkg);
+        saveTargets();
+        refreshTargetsList();
+    }
+
+    private void refreshTargetsList() {
+        llTargetsContainer.removeAllViews();
+        PackageManager pm = getPackageManager();
+
+        tvTargetsHint.setText(targetPackages.isEmpty()
+                ? "Порожній список = усі додатки"
+                : targetPackages.size() + " " + pluralApps(targetPackages.size()));
+
+        for (String pkg : targetPackages) {
+            View row = LayoutInflater.from(this).inflate(R.layout.item_target_app, llTargetsContainer, false);
+            ImageView icon = row.findViewById(R.id.iv_app_icon);
+            TextView tvName = row.findViewById(R.id.tv_app_name);
+            TextView tvPkg = row.findViewById(R.id.tv_app_pkg);
+            ImageView btnRemove = row.findViewById(R.id.btn_remove);
+
+            tvPkg.setText(pkg);
+            try {
+                ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+                tvName.setText(pm.getApplicationLabel(ai));
+                icon.setImageDrawable(pm.getApplicationIcon(ai));
+            } catch (PackageManager.NameNotFoundException e) {
+                tvName.setText(pkg);
+            }
+
+            btnRemove.setOnClickListener(v -> removeTarget(pkg));
+            llTargetsContainer.addView(row);
+        }
+    }
+
+    private void showAppPicker() {
+        if (!ensurePermission()) return;
+
+        PackageManager pm = getPackageManager();
+        List<ApplicationInfo> allApps = pm.getInstalledApplications(0);
+
+        // Filter: only user apps (not system), not already selected, not self
+        List<ApplicationInfo> candidates = new ArrayList<>();
+        for (ApplicationInfo ai : allApps) {
+            if ((ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0) continue;
+            if (ai.packageName.equals(getPackageName())) continue;
+            if (targetPackages.contains(ai.packageName)) continue;
+            candidates.add(ai);
+        }
+        Collections.sort(candidates, (a, b) ->
+                pm.getApplicationLabel(a).toString().compareToIgnoreCase(
+                        pm.getApplicationLabel(b).toString()));
+
+        // Build dialog with search
+        LinearLayout dialogRoot = new LinearLayout(this);
+        dialogRoot.setOrientation(LinearLayout.VERTICAL);
+        dialogRoot.setPadding(dp(16), dp(12), dp(16), 0);
+
+        EditText etSearch = new EditText(this);
+        etSearch.setHint("Пошук...");
+        etSearch.setTextColor(getColor(R.color.text_primary));
+        etSearch.setHintTextColor(getColor(R.color.text_hint));
+        etSearch.setBackgroundColor(getColor(R.color.card_dark));
+        etSearch.setPadding(dp(12), dp(10), dp(12), dp(10));
+        dialogRoot.addView(etSearch);
+
+        LinearLayout listContainer = new LinearLayout(this);
+        listContainer.setOrientation(LinearLayout.VERTICAL);
+
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(listContainer);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(360));
+        scroll.setLayoutParams(lp);
+        dialogRoot.addView(scroll);
+
+        AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog)
+                .setTitle("Обрати додаток")
+                .setView(dialogRoot)
+                .setNegativeButton("Скасувати", null)
+                .create();
+
+        Runnable buildList = () -> {
+            String query = etSearch.getText().toString().toLowerCase().trim();
+            listContainer.removeAllViews();
+            int count = 0;
+            for (ApplicationInfo ai : candidates) {
+                CharSequence label = pm.getApplicationLabel(ai);
+                if (!query.isEmpty()
+                        && !label.toString().toLowerCase().contains(query)
+                        && !ai.packageName.toLowerCase().contains(query)) continue;
+                if (++count > 50) break;
+
+                View row = LayoutInflater.from(this).inflate(R.layout.item_target_app, listContainer, false);
+                ImageView icon = row.findViewById(R.id.iv_app_icon);
+                TextView tvName = row.findViewById(R.id.tv_app_name);
+                TextView tvPkg = row.findViewById(R.id.tv_app_pkg);
+                row.findViewById(R.id.btn_remove).setVisibility(View.GONE);
+
+                tvName.setText(label);
+                tvPkg.setText(ai.packageName);
+                icon.setImageDrawable(pm.getApplicationIcon(ai));
+
+                row.setOnClickListener(v -> {
+                    addTarget(ai.packageName);
+                    dialog.dismiss();
+                    Toast.makeText(this, label + " додано", Toast.LENGTH_SHORT).show();
+                });
+                listContainer.addView(row);
+            }
+            if (count == 0) {
+                TextView empty = new TextView(this);
+                empty.setText("Нічого не знайдено");
+                empty.setTextColor(getColor(R.color.text_hint));
+                empty.setPadding(dp(14), dp(20), dp(14), dp(20));
+                listContainer.addView(empty);
+            }
+        };
+
+        etSearch.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            public void afterTextChanged(Editable s) { buildList.run(); }
+        });
+
+        buildList.run();
+        dialog.show();
+    }
+
+    private static String pluralApps(int n) {
+        if (n % 10 == 1 && n % 100 != 11) return "додаток";
+        if (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20)) return "додатки";
+        return "додатків";
+    }
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density);
+    }
+
+    // ── File picker ──
+
+    private void pickFile(String mimeType, int reqCode) {
+        if (!ensurePermission()) return;
+        Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+        intent.setType(mimeType);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        startActivityForResult(Intent.createChooser(intent, "Обрати файл"), reqCode);
+    }
+
+    private boolean camResDialogShown = false;
+    private void showCamResDialog() {
+        if (camResDialogShown) return;
+        camResDialogShown = true;
+        new AlertDialog.Builder(this)
+            .setTitle("Розширення камери невідомо")
+            .setMessage("Відкрийте камеру в цільовому додатку щоб визначити потрібне розширення для відео та фото.")
+            .setPositiveButton("OK", null)
+            .setCancelable(false)
+            .show();
+    }
+
+    private void autoResizePhoto(File photoFile) {
+        try {
+            File camResFile = new File(new File(getFilesDir(), "Camera1"), "camres.txt");
+            if (!camResFile.exists()) {
+                Toast.makeText(this, "Спочатку відкрийте камеру в цільовому додатку", Toast.LENGTH_LONG).show();
+                return;
+            }
+            byte[] rb = new byte[(int) camResFile.length()];
+            FileInputStream rfis = new FileInputStream(camResFile);
+            rfis.read(rb); rfis.close();
+            String[] parts = new String(rb).trim().split("x");
+            if (parts.length != 2) return;
+            int targetW = Integer.parseInt(parts[0]);
+            int targetH = Integer.parseInt(parts[1]);
+
+            Bitmap orig = BitmapFactory.decodeFile(photoFile.getAbsolutePath());
+            if (orig == null) return;
+            if (orig.getWidth() == targetW && orig.getHeight() == targetH) {
+                orig.recycle();
+                return;
+            }
+            Bitmap scaled = Bitmap.createScaledBitmap(orig, targetW, targetH, true);
+            orig.recycle();
+            FileOutputStream fos = new FileOutputStream(photoFile);
+            scaled.compress(Bitmap.CompressFormat.PNG, 100, fos);
+            fos.close();
+            scaled.recycle();
+            // Also update internal copy
+            File intDir = new File(getFilesDir(), "Camera1");
+            File intFile = new File(intDir, "1000.bmp");
+            FileInputStream src = new FileInputStream(photoFile);
+            FileOutputStream dst = new FileOutputStream(intFile);
+            byte[] buf = new byte[8192];
+            int r; while ((r = src.read(buf)) > 0) dst.write(buf, 0, r);
+            src.close(); dst.close();
+            intFile.setReadable(true, false);
+            Toast.makeText(this, "Фото змінено до " + targetW + "x" + targetH, Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            android.util.Log.e("VCAM", "autoResize: " + e);
+        }
+    }
+
+    // ── Media dir / permissions ──
+
+    private void resolveMediaDir() {
+        mediaDir = Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/";
+    }
+
+    private void saveToInternalAndGrant(Uri sourceUri, String destName) {
+        try {
+            File intDir = new File(getFilesDir(), "Camera1");
+            if (!intDir.exists()) intDir.mkdirs();
+            // Make directories world-traversable (including app data root)
+            getFilesDir().getParentFile().setExecutable(true, false);
+            getFilesDir().setExecutable(true, false);
+            getFilesDir().setReadable(true, false);
+            intDir.setExecutable(true, false);
+            intDir.setReadable(true, false);
+            File intFile = new File(intDir, destName);
+            try (InputStream in = getContentResolver().openInputStream(sourceUri);
+                 OutputStream out = new FileOutputStream(intFile)) {
+                byte[] buf = new byte[8192];
+                int len;
+                while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
+            }
+            // Make file world-readable
+            intFile.setReadable(true, false);
+        } catch (Exception e) {
+            android.util.Log.e("VCAM", "saveToInternal: " + e.getMessage());
+        }
+    }
+
+    private void ensureDir() {
+        File dir = new File(mediaDir);
+        if (!dir.exists()) dir.mkdirs();
+    }
+
+    private boolean ensurePermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            return this.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_DENIED
-                    && this.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_DENIED;
+            if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_DENIED
+                    || checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_DENIED) {
+                new AlertDialog.Builder(this)
+                        .setTitle("Дозвіл на зберігання")
+                        .setMessage("Потрібен доступ до сховища для роботи з файлами")
+                        .setPositiveButton("Дозволити", (d, i) ->
+                                requestPermissions(new String[]{
+                                        Manifest.permission.READ_EXTERNAL_STORAGE,
+                                        Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1))
+                        .setNegativeButton("Скасувати", null)
+                        .show();
+                return false;
+            }
         }
         return true;
     }
 
+    // ── Switches ──
 
-    private void sync_statue_with_files() {
-        Log.d(this.getApplication().getPackageName(), "【VCAM】[sync]同步开关状态");
-
-        if (!has_permission()){
-            request_permission();
-        }else {
-            File camera_dir = new File (Environment.getExternalStorageDirectory().getAbsolutePath()+"/DCIM/Camera1");
-            if (!camera_dir.exists()){
-                camera_dir.mkdir();
-            }
-        }
-
-        File disable_file = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/disable.jpg");
-        disable_switch.setChecked(disable_file.exists());
-
-        File force_show_file = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/force_show.jpg");
-        force_show_switch.setChecked(force_show_file.exists());
-
-        File play_sound_file = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/no-silent.jpg");
-        play_sound_switch.setChecked(play_sound_file.exists());
-
-        File force_private_dir_file = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/private_dir.jpg");
-        force_private_dir.setChecked(force_private_dir_file.exists());
-
-        File disable_toast_file = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/no_toast.jpg");
-        disable_toast_switch.setChecked(disable_toast_file.exists());
-
+    private void writeModeFile() {
+        try {
+            File intDir = new File(getFilesDir(), "Camera1");
+            if (!intDir.exists()) intDir.mkdirs();
+            File intMode = new File(intDir, "mode.txt");
+            boolean isPhoto = rbModePhoto.isChecked();
+            boolean isNoToast = swNoToast.isChecked();
+            String content = (isPhoto ? "photo" : "live") + ":" + (isNoToast ? "notoast" : "toast");
+            FileOutputStream fos = new FileOutputStream(intMode);
+            fos.write(content.getBytes());
+            fos.close();
+        } catch (Exception ignored) {}
     }
 
+    private void setupSwitch(Switch sw, String filename) {
+        sw.setOnCheckedChangeListener((btn, checked) -> {
+            if (!btn.isPressed()) return;
+            if (!ensurePermission()) return;
+            File f = new File(mediaDir, filename);
+            try {
+                if (checked && !f.exists()) f.createNewFile();
+                else if (!checked && f.exists()) f.delete();
+            } catch (IOException e) {
+                Toast.makeText(this, "Помилка: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            }
+            tintSwitch(sw, checked);
+        });
+    }
 
+    private void tintSwitch(Switch sw, boolean on) {
+        int thumbColor = on ? getColor(R.color.thumb_on) : getColor(R.color.thumb_off);
+        int trackColor = on ? getColor(R.color.track_on) : getColor(R.color.track_off);
+        sw.setThumbTintList(ColorStateList.valueOf(thumbColor));
+        sw.setTrackTintList(ColorStateList.valueOf(trackColor));
+    }
+
+    // ── Sync UI ──
+
+    private void syncUI() {
+        if (mediaDir == null) return;
+
+        File videoFile = new File(mediaDir, "virtual.mp4");
+        boolean active = videoFile.exists();
+        tvStatus.setText(active ? "Модуль активний" : "Немає virtual.mp4");
+        tvStatus.setTextColor(getColor(active ? R.color.success : R.color.error));
+        statusDot.setBackgroundResource(active ? R.drawable.status_dot_on : R.drawable.status_dot_off);
+        tvPath.setText(mediaDir);
+
+        loadVideoPreview(videoFile);
+
+        File photoFile = new File(mediaDir, "1000.bmp");
+        loadPhotoPreview(photoFile);
+
+        File modeFile = new File(mediaDir, MODE_FILE);
+        if (modeFile.exists()) rbModePhoto.setChecked(true);
+        else rbModeLive.setChecked(true);
+        // Read toast setting from internal mode.txt
+        boolean noToastOn = false;
+        try {
+            File intMode = new File(new File(getFilesDir(), "Camera1"), "mode.txt");
+            if (intMode.exists()) {
+                byte[] buf = new byte[(int) intMode.length()];
+                FileInputStream fis = new FileInputStream(intMode);
+                fis.read(buf);
+                fis.close();
+                String content = new String(buf).trim();
+                noToastOn = content.contains(":notoast");
+            }
+        } catch (Exception ignored) {}
+        swNoToast.setChecked(noToastOn);
+        tintSwitch(swNoToast, noToastOn);
+        writeModeFile();
+
+        // Show detected camera resolution
+        try {
+            File camResFile = new File(new File(getFilesDir(), "Camera1"), "camres.txt");
+            if (camResFile.exists()) {
+                byte[] rb = new byte[(int) camResFile.length()];
+                FileInputStream rfis = new FileInputStream(camResFile);
+                rfis.read(rb); rfis.close();
+                String res = new String(rb).trim();
+                tvCamRes.setText("Розширення камери: " + res);
+                tvCamRes.setVisibility(View.VISIBLE);
+            } else {
+                tvCamRes.setVisibility(View.GONE);
+                showCamResDialog();
+            }
+        } catch (Exception ignored) {
+            tvCamRes.setVisibility(View.GONE);
+            showCamResDialog();
+        }
+
+        refreshTargetsList();
+    }
+
+    // ── Media previews ──
+
+    private void loadVideoPreview(File videoFile) {
+        if (!videoFile.exists()) {
+            ivVideoThumb.setImageBitmap(null);
+            tvVideoEmpty.setVisibility(View.VISIBLE);
+            tvVideoDuration.setVisibility(View.GONE);
+            tvVideoInfo.setText("—");
+            return;
+        }
+        tvVideoEmpty.setVisibility(View.GONE);
+        tvVideoName.setText("virtual.mp4");
+        String sizeStr = formatSize(videoFile.length());
+        try {
+            MediaMetadataRetriever r = new MediaMetadataRetriever();
+            r.setDataSource(videoFile.getAbsolutePath());
+            Bitmap thumb = r.getFrameAtTime(0);
+            if (thumb != null) {
+                ivVideoThumb.setImageBitmap(thumb);
+                ivVideoThumb.setClipToOutline(true);
+            }
+            String dur = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            String w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+            String h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+            r.release();
+            if (dur != null) {
+                long ms = Long.parseLong(dur);
+                long sec = ms / 1000;
+                tvVideoDuration.setText(String.format("%d:%02d", sec / 60, sec % 60));
+                tvVideoDuration.setVisibility(View.VISIBLE);
+            }
+            String res = (w != null && h != null) ? w + "x" + h + "  " : "";
+            tvVideoInfo.setText(res + sizeStr);
+        } catch (Exception e) {
+            tvVideoInfo.setText(sizeStr);
+        }
+    }
+
+    private void loadPhotoPreview(File photoFile) {
+        if (!photoFile.exists()) {
+            ivPhotoThumb.setImageBitmap(null);
+            tvPhotoEmpty.setVisibility(View.VISIBLE);
+            tvPhotoInfo.setText("—");
+            return;
+        }
+        tvPhotoEmpty.setVisibility(View.GONE);
+        tvPhotoName.setText("1000.bmp");
+        String sizeStr = formatSize(photoFile.length());
+        try {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = 4;
+            Bitmap bmp = BitmapFactory.decodeFile(photoFile.getAbsolutePath(), opts);
+            if (bmp != null) {
+                ivPhotoThumb.setImageBitmap(bmp);
+                ivPhotoThumb.setClipToOutline(true);
+                BitmapFactory.Options fullOpts = new BitmapFactory.Options();
+                fullOpts.inJustDecodeBounds = true;
+                BitmapFactory.decodeFile(photoFile.getAbsolutePath(), fullOpts);
+                tvPhotoInfo.setText(fullOpts.outWidth + "x" + fullOpts.outHeight + "  " + sizeStr);
+            } else {
+                tvPhotoInfo.setText(sizeStr);
+            }
+        } catch (Exception e) {
+            tvPhotoInfo.setText(sizeStr);
+        }
+    }
+
+    private static String formatSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format("%.1f KB", bytes / 1024.0);
+        return String.format("%.1f MB", bytes / (1024.0 * 1024.0));
+    }
 }
-
-
-
