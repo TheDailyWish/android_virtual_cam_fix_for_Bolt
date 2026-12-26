@@ -83,6 +83,7 @@ public class HookMain implements IXposedHookLoadPackage {
     public static volatile boolean livePreviewDisabled = false;
     private static volatile long lastModeSync = 0;
     public static volatile boolean noToast = false;
+    public static volatile boolean moduleDisabled = false;
     public static volatile int camWidth = 0;
     public static volatile int camHeight = 0;
 
@@ -168,12 +169,22 @@ public class HookMain implements IXposedHookLoadPackage {
                 rd = 0;
                 while (rd < sz) { int r = in.read(data, rd, (int)(sz - rd)); if (r < 0) break; rd += r; }
                 String content = new String(data).trim();
-                // Format: "photo:notoast" or "live:toast" or just "photo"/"live"
-                String[] parts = content.split(":");
+                // Format: "off:photo:notoast" or "live:toast" or just "photo"/"live"
+                boolean wasDisabled = moduleDisabled;
+                moduleDisabled = content.startsWith("off:");
+                String rest = moduleDisabled ? content.substring(4) : content;
+                String[] parts = rest.split(":");
                 String mode = parts[0];
                 livePreviewDisabled = "photo".equals(mode);
                 noToast = parts.length > 1 && "notoast".equals(parts[1]);
-                XposedBridge.log("\u3010VCAM\u3011mode=" + mode + " livePreviewDisabled=" + livePreviewDisabled + " noToast=" + noToast);
+                XposedBridge.log("\u3010VCAM\u3011disabled=" + moduleDisabled + " mode=" + mode + " livePreviewDisabled=" + livePreviewDisabled + " noToast=" + noToast);
+                if (moduleDisabled && !wasDisabled) {
+                    // Stop all active MediaPlayers when disable toggled on
+                    try { if (c2_player != null) { c2_player.stop(); c2_player.release(); c2_player = null; } } catch (Throwable ignored) {}
+                    try { if (c2_player_1 != null) { c2_player_1.stop(); c2_player_1.release(); c2_player_1 = null; } } catch (Throwable ignored) {}
+                    try { if (mMediaPlayer != null) { mMediaPlayer.stop(); mMediaPlayer.release(); mMediaPlayer = null; } } catch (Throwable ignored) {}
+                    try { if (mplayer1 != null) { mplayer1.stop(); mplayer1.release(); mplayer1 = null; } } catch (Throwable ignored) {}
+                }
             }
             sock.close();
         } catch (Throwable e) { /* VCAM not running, keep current mode */ }
@@ -224,6 +235,7 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedBridge.hookMethod(targetMethod, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    if (moduleDisabled) return;
                     Object outputFileOpts = null;
                     java.util.concurrent.Executor executor = null;
                     Object callback = null;
@@ -581,7 +593,7 @@ public class HookMain implements IXposedHookLoadPackage {
 
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                        if (livePreviewDisabled) return;
+                        if (moduleDisabled || livePreviewDisabled) return;
                         try {
                             android.media.ImageReader origReader = (android.media.ImageReader) param.thisObject;
                             int fmt = origReader.getImageFormat();
@@ -757,10 +769,10 @@ public class HookMain implements IXposedHookLoadPackage {
                 File file = new File(video_path + "virtual.mp4");
                 if (file.exists()) {
                     File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                    if (control_file.exists()){
+                    if (moduleDisabled || control_file.exists()){
                         return;
                     }
-                    if (livePreviewDisabled) return;
+                    if (moduleDisabled || livePreviewDisabled) return;
                     if (is_hooked) {
                         is_hooked = false;
                         return;
@@ -811,11 +823,11 @@ public class HookMain implements IXposedHookLoadPackage {
                 c2_state_cb = (CameraDevice.StateCallback) param.args[1];
                 c2_state_callback = param.args[1].getClass();
                 File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                if (control_file.exists()) {
+                if (moduleDisabled || control_file.exists()) {
                     return;
                 }
                 syncMediaFiles();
-                if (livePreviewDisabled) return;
+                if (moduleDisabled || livePreviewDisabled) return;
                 File file = new File(video_path + "virtual.mp4");
                 if (!file.exists()) return;
                 if (sameCallback) return;
@@ -836,11 +848,11 @@ public class HookMain implements IXposedHookLoadPackage {
                     boolean sameCallback2 = param.args[2].equals(c2_state_cb);
                     c2_state_cb = (CameraDevice.StateCallback) param.args[2];
                     File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                    if (control_file.exists()) {
+                    if (moduleDisabled || control_file.exists()) {
                         return;
                     }
                     syncMediaFiles();
-                    if (livePreviewDisabled) return;
+                    if (moduleDisabled || livePreviewDisabled) return;
                     File file = new File(video_path + "virtual.mp4");
                     if (!file.exists()) return;
                     if (sameCallback2) return;
@@ -892,6 +904,7 @@ public class HookMain implements IXposedHookLoadPackage {
         XposedHelpers.findAndHookMethod("android.hardware.Camera", lpparam.classLoader, "takePicture", Camera.ShutterCallback.class, Camera.PictureCallback.class, Camera.PictureCallback.class, Camera.PictureCallback.class, new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
+                if (moduleDisabled) return;
                 XposedBridge.log("【VCAM】4参数拍照");
                 if (param.args[1] != null) {
                     process_a_shot_YUV(param);
@@ -1007,7 +1020,7 @@ public class HookMain implements IXposedHookLoadPackage {
                 showVcamToast();
                 File file = new File(video_path + "virtual.mp4");
                 if (!file.exists()) return;
-                if (livePreviewDisabled) return;
+                if (moduleDisabled || livePreviewDisabled) return;
                 is_someone_playing = false;
                 XposedBridge.log("【VCAM】开始预览");
                 start_preview_camera = (Camera) param.thisObject;
@@ -1109,10 +1122,10 @@ public class HookMain implements IXposedHookLoadPackage {
                     return;
                 }
                 File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                if (control_file.exists()) {
+                if (moduleDisabled || control_file.exists()) {
                     return;
                 }
-                if (livePreviewDisabled) return;
+                if (moduleDisabled || livePreviewDisabled) return;
                 mcamera1 = (Camera) param.thisObject;
                 ori_holder = (SurfaceHolder) param.args[0];
                 if (c1_fake_texture == null) {
@@ -1162,10 +1175,10 @@ public class HookMain implements IXposedHookLoadPackage {
                     return;
                 }
                 File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                if (control_file.exists()) {
+                if (moduleDisabled || control_file.exists()) {
                     return;
                 }
-                if (livePreviewDisabled) return;
+                if (moduleDisabled || livePreviewDisabled) return;
                 String surfaceInfo = param.args[0].toString();
                 if (surfaceInfo.contains("Surface(name=null)")) {
                     if (c2_reader_Surfcae == null) {
@@ -1213,10 +1226,10 @@ public class HookMain implements IXposedHookLoadPackage {
                     return;
                 }
                 File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                if (control_file.exists()) {
+                if (moduleDisabled || control_file.exists()) {
                     return;
                 }
-                if (livePreviewDisabled) return;
+                if (moduleDisabled || livePreviewDisabled) return;
                 Surface rm_surf = (Surface) param.args[0];
                 if (rm_surf.equals(c2_preview_Surfcae)) {
                     c2_preview_Surfcae = null;
@@ -1245,6 +1258,13 @@ public class HookMain implements IXposedHookLoadPackage {
                     return;
                 }
                 c2_builder = (CaptureRequest.Builder) param.thisObject;
+                // Periodic mode sync for Camera2 (every 3s)
+                long now = System.currentTimeMillis();
+                if (now - lastModeSync > 3000) {
+                    lastModeSync = now;
+                    try { syncMediaFiles(); } catch (Throwable ignored) {}
+                }
+                if (moduleDisabled) return;
                 File file = new File(video_path + "virtual.mp4");
                 File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
                 need_to_show_toast = !toast_control.exists();
@@ -1259,10 +1279,10 @@ public class HookMain implements IXposedHookLoadPackage {
                 }
 
                 File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                if (control_file.exists()) {
+                if (moduleDisabled || control_file.exists()) {
                     return;
                 }
-                if (livePreviewDisabled) return;
+                if (moduleDisabled || livePreviewDisabled) return;
                 XposedBridge.log("【VCAM】开始build请求");
                 process_camera2_play();
 
@@ -1436,7 +1456,7 @@ public class HookMain implements IXposedHookLoadPackage {
         XposedHelpers.findAndHookMethod(hooked_class, "onOpened", CameraDevice.class, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                if (livePreviewDisabled) return;
+                if (moduleDisabled || livePreviewDisabled) return;
                 need_recreate = true;
                 create_virtual_surface();
                 if (c2_player != null) {
@@ -1564,7 +1584,7 @@ public class HookMain implements IXposedHookLoadPackage {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                             super.beforeHookedMethod(param);
-                            if (livePreviewDisabled) return;
+                            if (moduleDisabled || livePreviewDisabled) return;
                             if (param.args[0] != null) {
                                 XposedBridge.log("【VCAM】执行了 createCaptureSession -5484987");
                                 sessionConfiguration = (SessionConfiguration) param.args[0];
@@ -1630,7 +1650,7 @@ public class HookMain implements IXposedHookLoadPackage {
                     }
                     try { syncMediaFiles(); } catch (Throwable ignored) {}
                     File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                    if (control_file.exists()) {
+                    if (moduleDisabled || control_file.exists()) {
                         return;
                     }
                     File photoOnlyFlag = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/mode_photo_only.flag");
@@ -1686,7 +1706,7 @@ public class HookMain implements IXposedHookLoadPackage {
                     }
                     try { syncMediaFiles(); } catch (Throwable ignored) {}
                     File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                    if (control_file.exists()) {
+                    if (moduleDisabled || control_file.exists()) {
                         return;
                     }
                     File photoOnlyFlag = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/mode_photo_only.flag");
@@ -1719,14 +1739,14 @@ public class HookMain implements IXposedHookLoadPackage {
         Class preview_cb_class = param.args[0].getClass();
         int need_stop = 0;
         File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-        if (control_file.exists()) {
+        if (moduleDisabled || control_file.exists()) {
             need_stop = 1;
         }
         File file = new File(video_path + "virtual.mp4");
         File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
         need_to_show_toast = !toast_control.exists();
         File photoOnlyFlag_cb = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/mode_photo_only.flag");
-        if (livePreviewDisabled || photoOnlyFlag_cb.exists() || !file.exists()) {
+        if (moduleDisabled || livePreviewDisabled || photoOnlyFlag_cb.exists() || !file.exists()) {
             need_stop = 1;
         }
         int finalNeed_stop = need_stop;
@@ -1739,7 +1759,7 @@ public class HookMain implements IXposedHookLoadPackage {
                     lastModeSync = now;
                     try { syncMediaFiles(); } catch (Throwable ignored) {}
                 }
-                if (livePreviewDisabled) return;
+                if (moduleDisabled || livePreviewDisabled) return;
                 Camera localcam = (android.hardware.Camera) paramd.args[1];
                 if (localcam.equals(camera_onPreviewFrame)) {
                     if (data_buffer == null) return;

@@ -8,8 +8,11 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
+import android.app.ProgressDialog;
 import android.graphics.BitmapFactory;
+import android.graphics.Matrix;
 import android.graphics.drawable.Drawable;
+import android.media.ExifInterface;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
@@ -56,7 +59,7 @@ public class MainActivity extends Activity {
 
     private RadioGroup rgMode;
     private RadioButton rbModeLive, rbModePhoto;
-    private Switch swNoToast;
+    private Switch swNoToast, swDisable, swAutoResize;
     private ImageView ivVideoThumb, ivPhotoThumb;
     private TextView tvVideoEmpty, tvPhotoEmpty;
     private TextView tvVideoName, tvVideoInfo, tvVideoDuration;
@@ -142,6 +145,8 @@ public class MainActivity extends Activity {
         tvPhotoInfo = findViewById(R.id.tv_photo_info);
 
         swNoToast = findViewById(R.id.sw_no_toast);
+        swDisable = findViewById(R.id.sw_disable);
+        swAutoResize = findViewById(R.id.sw_auto_resize);
 
         llTargetsContainer = findViewById(R.id.ll_targets_container);
         tvTargetsHint = findViewById(R.id.tv_targets_hint);
@@ -181,9 +186,29 @@ public class MainActivity extends Activity {
             writeModeFile();
         });
 
+        swDisable.setOnCheckedChangeListener((btn, checked) -> {
+            if (!btn.isPressed()) return;
+            tintSwitch(swDisable, checked);
+            writeModeFile();
+        });
+
+        swAutoResize.setOnCheckedChangeListener((btn, checked) -> {
+            if (!btn.isPressed()) return;
+            tintSwitch(swAutoResize, checked);
+            // Save preference
+            try {
+                File intDir = new File(getFilesDir(), "Camera1");
+                if (!intDir.exists()) intDir.mkdirs();
+                File f = new File(intDir, "autoresize.flag");
+                if (checked) new FileOutputStream(f).close();
+                else if (f.exists()) f.delete();
+            } catch (Exception ignored) {}
+        });
+
         resolveMediaDir();
         loadTargets();
         syncUI();
+        showStartupHint();
     }
 
     @Override
@@ -220,12 +245,15 @@ public class MainActivity extends Activity {
             int len;
             while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
             Toast.makeText(this, "Збережено: " + destName, Toast.LENGTH_SHORT).show();
-            // Auto-resize photo to match camera resolution
             if ("1000.bmp".equals(destName)) {
+                fixExifOrientation(destFile);
                 autoResizePhoto(destFile);
             }
-            // Also save to internal storage and grant URI permission to target apps
             saveToInternalAndGrant(uri, destName);
+            if ("virtual.mp4".equals(destName) && swAutoResize.isChecked()) {
+                autoResizeVideo(destFile);
+                return;
+            }
         } catch (Exception e) {
             Toast.makeText(this, "Помилка: " + e.getMessage(), Toast.LENGTH_SHORT).show();
         }
@@ -417,13 +445,28 @@ public class MainActivity extends Activity {
         startActivityForResult(Intent.createChooser(intent, "Обрати файл"), reqCode);
     }
 
-    private boolean camResDialogShown = false;
-    private void showCamResDialog() {
-        if (camResDialogShown) return;
-        camResDialogShown = true;
+    private boolean startupHintShown = false;
+    private void showStartupHint() {
+        if (startupHintShown) return;
+        startupHintShown = true;
+        File camResFile = new File(new File(getFilesDir(), "Camera1"), "camres.txt");
+        String resInfo;
+        if (camResFile.exists()) {
+            try {
+                byte[] rb = new byte[(int) camResFile.length()];
+                FileInputStream rfis = new FileInputStream(camResFile);
+                rfis.read(rb); rfis.close();
+                resInfo = "Розширення камери: " + new String(rb).trim();
+            } catch (Exception e) {
+                resInfo = "Розширення камери невідомо. Відкрийте камеру в цільовому додатку.";
+            }
+        } else {
+            resInfo = "Розширення камери невідомо. Відкрийте камеру в цільовому додатку щоб визначити потрібне розширення.";
+        }
         new AlertDialog.Builder(this)
-            .setTitle("Розширення камери невідомо")
-            .setMessage("Відкрийте камеру в цільовому додатку щоб визначити потрібне розширення для відео та фото.")
+            .setTitle("Підказка")
+            .setMessage(resInfo + "\n\n" +
+                "Для коректної підміни використовуйте відео та фото з тією ж орієнтацією, яку використовує камера цільового додатку.")
             .setPositiveButton("OK", null)
             .setCancelable(false)
             .show();
@@ -446,11 +489,16 @@ public class MainActivity extends Activity {
 
             Bitmap orig = BitmapFactory.decodeFile(photoFile.getAbsolutePath());
             if (orig == null) return;
-            if (orig.getWidth() == targetW && orig.getHeight() == targetH) {
+            // Match orientation: if photo is portrait but target is landscape, swap
+            boolean photoPortrait = orig.getHeight() > orig.getWidth();
+            boolean targetLandscape = targetW > targetH;
+            int tw = (photoPortrait && targetLandscape) ? targetH : targetW;
+            int th = (photoPortrait && targetLandscape) ? targetW : targetH;
+            if (orig.getWidth() == tw && orig.getHeight() == th) {
                 orig.recycle();
                 return;
             }
-            Bitmap scaled = Bitmap.createScaledBitmap(orig, targetW, targetH, true);
+            Bitmap scaled = Bitmap.createScaledBitmap(orig, tw, th, true);
             orig.recycle();
             FileOutputStream fos = new FileOutputStream(photoFile);
             scaled.compress(Bitmap.CompressFormat.PNG, 100, fos);
@@ -471,6 +519,58 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void autoResizeVideo(File videoFile) {
+        try {
+            File camResFile = new File(new File(getFilesDir(), "Camera1"), "camres.txt");
+            if (!camResFile.exists()) {
+                Toast.makeText(this, "Спочатку відкрийте камеру в цільовому додатку", Toast.LENGTH_LONG).show();
+                syncUI();
+                return;
+            }
+            byte[] rb = new byte[(int) camResFile.length()];
+            FileInputStream rfis = new FileInputStream(camResFile);
+            rfis.read(rb); rfis.close();
+            String[] parts = new String(rb).trim().split("x");
+            if (parts.length != 2) { syncUI(); return; }
+            int targetW = Integer.parseInt(parts[0]);
+            int targetH = Integer.parseInt(parts[1]);
+
+            ProgressDialog pd = new ProgressDialog(this);
+            pd.setMessage("Конвертація відео...");
+            pd.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+            pd.setMax(100);
+            pd.setCancelable(false);
+            pd.show();
+
+            File tmpFile = new File(videoFile.getParent(), "virtual_tmp.mp4");
+            VideoResizer.resize(videoFile, tmpFile, targetW, targetH, new VideoResizer.Callback() {
+                @Override
+                public void onProgress(int percent) {
+                    runOnUiThread(() -> pd.setProgress(percent));
+                }
+                @Override
+                public void onDone(boolean success, String msg) {
+                    runOnUiThread(() -> {
+                        pd.dismiss();
+                        if (success) {
+                            videoFile.delete();
+                            tmpFile.renameTo(videoFile);
+                            saveToInternalAndGrant(null, "virtual.mp4");
+                            Toast.makeText(MainActivity.this, "Відео змінено до " + msg, Toast.LENGTH_SHORT).show();
+                        } else {
+                            tmpFile.delete();
+                            Toast.makeText(MainActivity.this, "Помилка конвертації: " + msg, Toast.LENGTH_LONG).show();
+                        }
+                        syncUI();
+                    });
+                }
+            });
+        } catch (Exception e) {
+            android.util.Log.e("VCAM", "autoResizeVideo: " + e);
+            syncUI();
+        }
+    }
+
     // ── Media dir / permissions ──
 
     private void resolveMediaDir() {
@@ -481,23 +581,47 @@ public class MainActivity extends Activity {
         try {
             File intDir = new File(getFilesDir(), "Camera1");
             if (!intDir.exists()) intDir.mkdirs();
-            // Make directories world-traversable (including app data root)
             getFilesDir().getParentFile().setExecutable(true, false);
             getFilesDir().setExecutable(true, false);
             getFilesDir().setReadable(true, false);
             intDir.setExecutable(true, false);
             intDir.setReadable(true, false);
             File intFile = new File(intDir, destName);
-            try (InputStream in = getContentResolver().openInputStream(sourceUri);
+            // Copy from mediaDir (already EXIF-fixed) instead of original uri
+            File srcFile = new File(mediaDir, destName);
+            try (InputStream in = new FileInputStream(srcFile);
                  OutputStream out = new FileOutputStream(intFile)) {
                 byte[] buf = new byte[8192];
                 int len;
                 while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
             }
-            // Make file world-readable
             intFile.setReadable(true, false);
         } catch (Exception e) {
             android.util.Log.e("VCAM", "saveToInternal: " + e.getMessage());
+        }
+    }
+
+    private void fixExifOrientation(File photoFile) {
+        try {
+            ExifInterface exif = new ExifInterface(photoFile.getAbsolutePath());
+            int orient = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+            int deg = 0;
+            if (orient == ExifInterface.ORIENTATION_ROTATE_90) deg = 90;
+            else if (orient == ExifInterface.ORIENTATION_ROTATE_180) deg = 180;
+            else if (orient == ExifInterface.ORIENTATION_ROTATE_270) deg = 270;
+            if (deg == 0) return;
+            Bitmap bmp = BitmapFactory.decodeFile(photoFile.getAbsolutePath());
+            if (bmp == null) return;
+            Matrix m = new Matrix();
+            m.postRotate(deg);
+            Bitmap rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), m, true);
+            bmp.recycle();
+            FileOutputStream fos = new FileOutputStream(photoFile);
+            rotated.compress(Bitmap.CompressFormat.PNG, 100, fos);
+            fos.close();
+            rotated.recycle();
+        } catch (Exception e) {
+            android.util.Log.e("VCAM", "fixExif: " + e);
         }
     }
 
@@ -532,9 +656,10 @@ public class MainActivity extends Activity {
             File intDir = new File(getFilesDir(), "Camera1");
             if (!intDir.exists()) intDir.mkdirs();
             File intMode = new File(intDir, "mode.txt");
+            boolean isOff = swDisable.isChecked();
             boolean isPhoto = rbModePhoto.isChecked();
             boolean isNoToast = swNoToast.isChecked();
-            String content = (isPhoto ? "photo" : "live") + ":" + (isNoToast ? "notoast" : "toast");
+            String content = (isOff ? "off:" : "") + (isPhoto ? "photo" : "live") + ":" + (isNoToast ? "notoast" : "toast");
             FileOutputStream fos = new FileOutputStream(intMode);
             fos.write(content.getBytes());
             fos.close();
@@ -583,8 +708,9 @@ public class MainActivity extends Activity {
         File modeFile = new File(mediaDir, MODE_FILE);
         if (modeFile.exists()) rbModePhoto.setChecked(true);
         else rbModeLive.setChecked(true);
-        // Read toast setting from internal mode.txt
+        // Read settings from internal mode.txt
         boolean noToastOn = false;
+        boolean disableOn = false;
         try {
             File intMode = new File(new File(getFilesDir(), "Camera1"), "mode.txt");
             if (intMode.exists()) {
@@ -594,10 +720,16 @@ public class MainActivity extends Activity {
                 fis.close();
                 String content = new String(buf).trim();
                 noToastOn = content.contains(":notoast");
+                disableOn = content.startsWith("off:");
             }
         } catch (Exception ignored) {}
         swNoToast.setChecked(noToastOn);
         tintSwitch(swNoToast, noToastOn);
+        swDisable.setChecked(disableOn);
+        tintSwitch(swDisable, disableOn);
+        boolean autoResizeOn = new File(new File(getFilesDir(), "Camera1"), "autoresize.flag").exists();
+        swAutoResize.setChecked(autoResizeOn);
+        tintSwitch(swAutoResize, autoResizeOn);
         writeModeFile();
 
         // Show detected camera resolution
@@ -612,11 +744,9 @@ public class MainActivity extends Activity {
                 tvCamRes.setVisibility(View.VISIBLE);
             } else {
                 tvCamRes.setVisibility(View.GONE);
-                showCamResDialog();
             }
         } catch (Exception ignored) {
             tvCamRes.setVisibility(View.GONE);
-            showCamResDialog();
         }
 
         refreshTargetsList();
